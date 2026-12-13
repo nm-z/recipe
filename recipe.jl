@@ -1586,9 +1586,79 @@ end
 
 # ==== API ====
 @sec API begin
-# recipe.rs 7104-7243, 9032-9277, 18707-18717, 18853-19621 and cli.rs: Model DSL, Recipe, losses, metrics, Train, reports, CLI. Budget 36,000.
-# Placeholder until the API section lands: usage check only.
-Recipe.julia_main() = (println(stderr, "usage: recipe [--device <name>] <source.jl> [export]"); Cint(2))
+# recipe.rs 7104-7243, 9032-9277, 18707-18717, 18853-19621 + cli.rs: Model DSL, losses, metrics, Train, reports, julia_main.
+const USAGE = "usage: recipe [--device <name>] <source.jl> [export]"
+inv(m) = (println(stderr, m); exit(2))
+mapped(m, suf) = (m === nothing || m == "" ? Tuple{String,String}[] : [(String(t)*"."*suf, String(p)) for x in split(String(m), ';') for (t,p) in (split(x, '=') |> y -> length(y)==2 ? (y,) : ())])
+function _export(src, sel)
+	isfile(src) || error("cannot inspect $src")
+	dev = sel === nothing ? nothing : last(split(sel, ':'))
+	(dev === nothing || dev == "cpu" || startswith(dev,"amd") || startswith(dev,"nv")) || inv("export device must be cpu, an amd device, or an nv device")
+	arts = Tuple{String,String}[]
+	append!(arts, mapped(get(ENV,"RECIPE_HSA_CODE_OBJECTS", nothing), "hsaco"))
+	haskey(ENV,"RECIPE_CPU_ARCHIVE") && push!(arts, ("cpu.a", ENV["RECIPE_CPU_ARCHIVE"]))
+	append!(arts, mapped(get(ENV,"RECIPE_HSA_ASSEMBLIES", nothing), "amd.s"))
+	haskey(ENV,"RECIPE_NV_PTX") && push!(arts, ("ptx", ENV["RECIPE_NV_PTX"]))
+	filter!(a -> dev === nothing || (dev=="cpu" ? a[1]=="cpu.a" : startswith(dev,"amd") ? (endswith(a[1],".hsaco")||endswith(a[1],".amd.s")) : a[1]=="ptx"), arts)
+	!isempty(arts) || error("Recipe artifacts for $(something(sel,"this build")) were not compiled")
+	for (ext, compiled) in arts
+		out = joinpath(dirname(src), "recipe."*ext)
+		cp(compiled, out; force=true)
+		println(stderr, "exported: $out")
+	end
+end
+function _run(src, dev)
+	exe = abspath(PROGRAM_FILE)
+	dir = dirname(exe)
+	cmd = `$(Base.julia_cmd()) --project=$(ROOT) --startup-file=no $src`
+	dev !== nothing && (cmd = addenv(cmd, "RECIPE_DEVICE"=>dev))
+	try
+		p = run(cmd; wait=true)
+		exit(p.exitcode)
+	catch e
+		e isa ProcessFailedException && exit(e.procs[1].exitcode)
+		rethrow()
+	end
+end
+function Recipe.julia_main()::Cint
+	args = copy(ARGS)
+	src = nothing; op = nothing; dev = nothing
+	i = 1
+	while i <= length(args)
+		a = args[i]
+		if a == "--device"
+			i += 1; i <= length(args) || inv(USAGE)
+			dev !== nothing && inv("duplicate --device")
+			dev = args[i]
+		elseif startswith(a, "--")
+			inv(USAGE)
+		elseif src === nothing
+			src = a
+		elseif op === nothing
+			op = a
+		else
+			inv(USAGE)
+		end
+		i += 1
+	end
+	src === nothing && inv(USAGE)
+	srcp = abspath(src)
+	endswith(srcp, ".jl") || endswith(srcp, ".rs") || inv("recipe requires a Julia source")
+	try
+		if op === nothing
+			_run(srcp, dev)
+		elseif op == "export"
+			_export(srcp, dev)
+		else
+			inv(USAGE)
+		end
+	catch e
+		if e isa SystemExit; return Cint(e.code) end
+		println(stderr, sprint(showerror, e, catch_backtrace()))
+		return Cint(1)
+	end
+	Cint(0)
+end
 end
 
 # ==== GRAPH ====
