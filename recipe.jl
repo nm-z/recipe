@@ -637,21 +637,946 @@ end
 # ==== QIR ====
 @sec QIR begin
 # recipe.rs 2522-3505 (mod quantized): QuantOps, dequant_* over HostQuantOps / NativeQuantOps. Budget 36,000. Parity: IR text, host bits.
+# QuantOps: Int is UInt64 (host) or an SSA name (IR); Value is Float64 or an SSA name. QuantIntOp/QuantValueOp are the Julia
+# functions + - * div rem << >>> & | xor (IR mnemonic from QM). Constant operands may be plain integers in both.
+# Uses stubs pointer_type (IRA), native_literal and alignment (IRB). QUANT and IRB build Recipe.QIR.IqLayout(…) etc.,
+# HostQuantOps(block bytes, 0-based index) and NativeQuantOps(backend, precision), then call dequant_*(ops, …).
+struct HostQuantOps{V<:AbstractVector{UInt8}}; bytes::V; index::Int end
+mutable struct NativeQuantOps; globals::String; ir::String; backend::Backend; precision::NativePrecision; next::Int end
+NativeQuantOps(b::Backend, p::NativePrecision) = NativeQuantOps("", "", b, p, 0)
+"packing ∈ :S :Xs :Xxs"
+struct IqLayout; man::Int; exp::Int; sign::Int; packing::Symbol; table_name::String; table::Vector{UInt16} end
+struct Iq1Layout; man::Int; exp::Int; sign::Int; medium::Bool; table_name::String; table::Vector{UInt16} end
+struct ScalarLayout; sign::Int; exp::Int; man::Int; variant::Int end
+struct Iq4Layout; sign::Int; exp::Int; man::Int; xs::Bool; table_name::String; table::Vector{Int8} end
+const HQ, NQ = HostQuantOps, NativeQuantOps
+const QM = IdDict{Any,String}((+) => "add", (-) => "sub", (*) => "mul", div => "udiv", rem => "urem", (<<) => "shl", (>>>) => "lshr", (&) => "and", (|) => "or", xor => "xor")
+qins(q::NQ, s) = (n = "%quant.$(q.next)"; q.next += 1; q.ir *= "$n = $s\n"; n)
+qty(q::NQ) = q.precision.model_type
+qgep(q::NQ, o) = qins(q, "getelementptr inbounds i8, $(pointer_type(q.backend)) %block, i64 $o")
+qx(q::HQ) = UInt64(q.index); qx(::NQ) = "%local"
+qi(::HQ, f, l, r) = f(l, UInt64(r)); qi(q::NQ, f, l, r) = qins(q, "$(QM[f]) i64 $l, $r")
+"quant_bits"
+qb(q, v, s, w) = qi(q, &, qi(q, >>>, v, s), (UInt64(1) << w) - 1)
+"equal (==) / less (<)"
+qc(::HQ, f, l, r) = UInt64(f(l, r)); qc(q::NQ, f, l, r) = qins(q, "zext i1 $(qins(q, "icmp $(f == (==) ? "eq" : "ult") i64 $l, $r")) to i64")
+"select_int, or select_value when v"
+qs(::HQ, c, y, n, v=false) = c != 0 ? y : n
+qs(q::NQ, c, y, n, v=false) = (t = v ? qty(q) : "i64"; qins(q, "select i1 $(qins(q, "icmp ne i64 $c, 0")), $t $y, $t $n"))
+"sign_extend"
+qe(::HQ, v, b) = reinterpret(UInt64, reinterpret(Int64, v << (64 - b)) >> (64 - b))
+qe(q::NQ, v, b) = qins(q, "sext i$b $(qins(q, "trunc i64 $v to i$b")) to i64")
+"load"
+ql(q::HQ, b, o) = (r = UInt64(0); for k in 0:b÷8-1; r |= UInt64(q.bytes[o+k+1]) << 8k end; r)
+ql(q::NQ, b, o) = (l = qins(q, "load i$b, $(pointer_type(q.backend)) $(qgep(q, o)), align $(b == 8 ? 1 : 2)"); b == 64 ? l : qins(q, "zext i$b $l to i64"))
+"half (w=16) / float (w=32)"
+qF(q::HQ, o, w) = (x = ql(q, w, o); Float64(w == 16 ? reinterpret(Float16, x % UInt16) : reinterpret(Float32, x % UInt32)))
+qF(q::NQ, o, w) = (t = w == 16 ? "half" : "float"; qins(q, "call $(qty(q)) @recipe.from.f$w($t $(qins(q, "load $t, $(pointer_type(q.backend)) $(qgep(q, o)), align $(w ÷ 8)")))"))
+"half_bits"
+qhb(::HQ, b) = Float64(reinterpret(Float16, b % UInt16))
+qhb(q::NQ, b) = qins(q, "call $(qty(q)) @recipe.from.f16(half $(qins(q, "bitcast i16 $(qins(q, "trunc i64 $b to i16")) to half")))")
+"table (UInt16 values) / signed_table (Int8 values)"
+qt(::HQ, n, v, i) = Int64(v[i+1]) % UInt64
+qt(q::NQ, n, v, i) = (s = eltype(v) == Int8; w = s ? 8 : 16; qins(q, "$(s ? 's' : 'z')ext i$w $(qins(q, "load i$w, ptr $(qins(q, "getelementptr inbounds [$(length(v)) x i$w], ptr @recipe_model_$n, i32 0, i64 $i")), align $(w ÷ 8)")) to i64"))
+"value_table"
+qvt(::HQ, n, v, i) = v[i+1]
+function qvt(q::NQ, n, v, i)
+	t = qty(q); g = "@recipe_model_$n"
+	occursin("$g =", q.globals) || (q.globals *= "$g = private unnamed_addr constant [$(length(v)) x $t] [$(join(("$t $(native_literal(q.precision.model, t, x))" for x in v), ", "))]\n")
+	qins(q, "load $t, ptr $(qins(q, "getelementptr inbounds [$(length(v)) x $t], ptr $g, i32 0, i64 $i")), align $(alignment(t))")
+end
+"number"
+qv(::HQ, v, s) = s ? Float64(reinterpret(Int64, v)) : Float64(v)
+qv(q::NQ, v, s) = qins(q, "call $(qty(q)) @recipe.from.$(s ? 's' : 'u')32(i32 $(qins(q, "trunc i64 $v to i32")))")
+"literal"
+qL(::HQ, x) = x; qL(q::NQ, x) = native_literal(q.precision.model, qty(q), x)
+"value"
+qo(::HQ, f, l, r) = f(l, r); qo(q::NQ, f, l, r) = (t = qty(q); qins(q, "call $t @recipe.$(QM[f])($t $l, $t $r)"))
+"signed"
+qsg(::HQ, m, s) = s != 0 ? -m : m
+qsg(q::NQ, m, s) = (t = qty(q); n = qins(q, "call $t @recipe.neg($t $m)"); qins(q, "select i1 $(qins(q, "icmp ne i64 $s, 0")), $t $n, $t $m"))
+"quant_parity_sign"
+function qps(q, s, l)
+	d = qi(q, &, qi(q, >>>, s, l), 1)
+	p = qi(q, xor, s, qi(q, >>>, s, 4)); p = qi(q, xor, p, qi(q, >>>, p, 2)); p = qi(q, xor, p, qi(q, >>>, p, 1)); p = qi(q, &, p, 1)
+	qs(q, qc(q, ==, l, 7), p, d)
+end
+qodd(q, c) = qv(q, qi(q, +, qi(q, *, c, 2), 1), false)
+qfac(q, b, o, e) = (f = ql(q, 8, qi(q, +, qi(q, div, b, 2), o)); qb(q, f, qi(q, *, qi(q, rem, b, 2), e), e))
+const QUNREACHABLE = "internal error: entered unreachable code"
+
+function Recipe.dequant_iq(q, L::IqLayout)
+	x = qx(q); ln = qi(q, rem, x, 8); sc = qF(q, 0, 16); m, p = L.man, L.packing
+	if m == 2 && p == :S
+		vb = qi(q, div, x, 16); sl = qi(q, div, x, 8); lo = ql(q, 8, qi(q, +, sl, 2))
+		h = ql(q, 8, qi(q, +, qi(q, div, sl, 4), 66)); h = qi(q, <<, qb(q, h, qi(q, *, qi(q, rem, sl, 4), 2), 2), 8)
+		g = qi(q, |, lo, h); sg = qb(q, ql(q, 8, qi(q, +, sl, 34)), ln, L.sign)
+		fc = qfac(q, vb, 74, L.exp); tl, mu, od = ln, 0.25, false
+	elseif m == 2 && p == :Xs
+		vb = qi(q, div, x, 16); sl = qi(q, div, x, 8)
+		w = ql(q, 16, qi(q, +, qi(q, *, sl, 2), 2)); g = qi(q, &, w, 511)
+		sg = qps(q, qi(q, >>>, w, 9), ln); fc = qfac(q, vb, 66, L.exp); tl, mu, od = ln, 0.25, false
+	elseif m in (2, 3) && p == :Xxs
+		vb = qi(q, div, x, 32); gr = qi(q, div, qi(q, rem, x, 32), 8); gb = qi(q, *, vb, 8)
+		gg = m == 2 ? gr : (a = qi(q, *, gr, 2); qi(q, +, a, qi(q, div, ln, 4)))
+		g = ql(q, 8, qi(q, +, qi(q, +, gb, gg), 2))
+		w = ql(q, 32, qi(q, +, qi(q, *, vb, m == 2 ? 8 : 4), m == 2 ? 6 : 66))
+		sg = qps(q, qb(q, w, qi(q, *, gr, 7), 7), ln); fc = qb(q, w, 28, L.exp)
+		tl = m == 2 ? ln : qi(q, rem, ln, 4); mu, od = m == 2 ? 0.25 : 0.5, false
+	elseif m == 3 && p == :S
+		vb = qi(q, div, x, 32); gr = qi(q, div, x, 4); lo = ql(q, 8, qi(q, +, gr, 2))
+		h = ql(q, 8, qi(q, +, qi(q, div, gr, 8), 66)); h = qi(q, <<, qb(q, h, qi(q, rem, gr, 8), 1), 8)
+		g = qi(q, |, lo, h); sg = qb(q, ql(q, 8, qi(q, +, qi(q, div, x, 8), 74)), ln, L.sign)
+		fc = qfac(q, vb, 106, L.exp); tl, mu, od = qi(q, rem, ln, 4), 1.0, true
+	else
+		panic(QUNREACHABLE)
+	end
+	tw = qt(q, L.table_name, L.table, g)
+	ma = qodd(q, qb(q, tw, qi(q, *, tl, m), m))
+	ex = od ? qodd(q, fc) : qo(q, +, qv(q, fc, false), qL(q, 0.5))
+	s = qo(q, *, qo(q, *, sc, ex), qL(q, mu))
+	qsg(q, qo(q, *, s, ma), sg)
+end
+
+function Recipe.dequant_iq1(q, L::Iq1Layout)
+	x = qx(q); ln = qi(q, rem, x, 8)
+	if L.medium
+		vb = qi(q, div, x, 16); gr = qi(q, div, qi(q, rem, x, 16), 8); h = ql(q, 8, qi(q, +, vb, 32))
+		lo = ql(q, 8, qi(q, +, qi(q, *, vb, 2), gr)); gs = qi(q, *, gr, 4)
+		g = qi(q, |, lo, qi(q, <<, qb(q, h, gs, 3), 8)); db = qb(q, h, qi(q, +, gs, 3), L.sign)
+		pk = ql(q, 64, 48); s = qb(q, pk, 12, 4)
+		for (o, w, k) in ((24, 8, 240), (36, 12, 3840), (48, 16, 61440)); s = qi(q, |, s, qi(q, &, qb(q, pk, o, w), k)) end
+		sc = qhb(q, s); sw = qi(q, *, qi(q, div, vb, 4), 16)
+		fc = qb(q, pk, qi(q, +, sw, qi(q, *, qi(q, rem, vb, 4), L.exp)), L.exp)
+	else
+		vb = qi(q, div, x, 32); gr = qi(q, div, qi(q, rem, x, 32), 8); h = ql(q, 16, qi(q, +, qi(q, *, vb, 2), 34))
+		lo = ql(q, 8, qi(q, +, qi(q, +, qi(q, *, vb, 4), 2), gr))
+		g = qi(q, |, lo, qi(q, <<, qb(q, h, qi(q, *, gr, L.exp), 3), 8))
+		db = qb(q, h, 15, L.sign); fc = qb(q, h, 12, L.exp); sc = qF(q, 0, 16)
+	end
+	tw = qt(q, L.table_name, L.table, g)
+	ma = qv(q, qi(q, -, qb(q, tw, qi(q, *, ln, L.man), L.man), 1), true)
+	ma = qo(q, +, ma, qs(q, db, qL(q, -0.125), qL(q, 0.125), true))
+	qo(q, *, qo(q, *, sc, qodd(q, fc)), ma)
+end
+
+function Recipe.dequant_q45k(q, man)
+	x = qx(q); sb = qi(q, div, x, 32); wi = qi(q, rem, x, 32)
+	pk = ql(q, 8, qi(q, +, qi(q, +, qi(q, *, qi(q, div, sb, 2), 32), wi), man == 4 ? 16 : 48))
+	c = qb(q, pk, qi(q, *, qi(q, rem, sb, 2), 4), 4)
+	man == 4 || (h = ql(q, 8, qi(q, +, qi(q, rem, qx(q), 32), 16)); c = qi(q, |, c, qi(q, <<, qb(q, h, qi(q, div, sb, 1), 1), 4)))
+	ls = qi(q, &, ql(q, 8, qi(q, +, sb, 4)), 63); lm = qi(q, &, ql(q, 8, qi(q, +, sb, 8)), 63)
+	hp = ql(q, 8, qi(q, +, sb, 8)); hb = ql(q, 8, sb)
+	a = qi(q, &, hp, 15); hs = qi(q, |, a, qi(q, <<, qi(q, >>>, hb, 6), 4))
+	hm = ql(q, 8, qi(q, +, sb, 4)); a = qi(q, >>>, hp, 4); hm = qi(q, |, a, qi(q, <<, qi(q, >>>, hm, 6), 4))
+	lo = qc(q, <, sb, 4); sc = qs(q, lo, ls, hs); mc = qs(q, lo, lm, hm)
+	s = qF(q, 0, 16); mn = qF(q, 2, 16); sc = qv(q, sc, false); mc = qv(q, mc, false); c = qv(q, c, false)
+	st = qo(q, *, s, sc); b = qo(q, *, mn, mc)
+	qo(q, -, qo(q, *, st, c), b)
+end
+
+function Recipe.dequant_q6k(q)
+	x = qx(q); ch = qi(q, div, x, 128); cl = qi(q, rem, x, 128); gr = qi(q, div, cl, 32); wi = qi(q, rem, cl, 32)
+	a = qi(q, +, wi, qi(q, *, qi(q, &, gr, 1), 32)); lo = ql(q, 8, qi(q, +, qi(q, *, ch, 64), a))
+	h = ql(q, 8, qi(q, +, qi(q, +, qi(q, *, ch, 32), wi), 128))
+	lb = qb(q, lo, qi(q, *, qi(q, div, gr, 2), 4), 4)
+	c = qi(q, -, qi(q, |, lb, qi(q, <<, qb(q, h, qi(q, *, gr, 2), 2), 4)), 32)
+	a = qi(q, div, wi, 16); a = qi(q, +, qi(q, *, gr, 2), a)
+	f = qe(q, ql(q, 8, qi(q, +, qi(q, +, qi(q, *, ch, 8), a), 192)), 8)
+	s = qF(q, 208, 16); f = qv(q, f, true); c = qv(q, c, true)
+	qo(q, *, qo(q, *, s, f), c)
+end
+
+function Recipe.dequant_scalar(q, L::ScalarLayout)
+	x = qx(q); hd = L.variant == 1 ? 4 : 2; m = L.man
+	nib(o) = qb(q, ql(q, 8, qi(q, +, qi(q, rem, x, 16), o)), qi(q, *, qi(q, div, x, 16), 4), 4)
+	c = m == 4 ? nib(hd) : m == 5 ? (a = nib(hd + 4); h = ql(q, 8, qi(q, +, qi(q, div, x, 8), hd)); qi(q, |, a, qi(q, <<, qb(q, h, qi(q, rem, x, 8), 1), 4))) :
+		m == 8 ? ql(q, 8, qi(q, +, x, hd)) : panic(QUNREACHABLE)
+	L.exp == 5 || panic(QUNREACHABLE); s = qF(q, 0, 16)
+	c = m == 8 ? qv(q, qe(q, c, 8), true) : L.variant == 0 ? qv(q, qi(q, -, c, qi(q, <<, 1, m - L.sign)), true) : qv(q, c, false)
+	r = qo(q, *, c, s)
+	L.variant == 1 && m != 8 ? qo(q, +, r, qF(q, 2, 16)) : r
+end
+
+function Recipe.dequant_q2k(q)
+	x = qx(q); o = qi(q, div, x, 16); se = qi(q, div, o, 8); sh = qi(q, *, qi(q, div, qi(q, rem, o, 8), 2), 2)
+	hi = qi(q, rem, o, 2); of = qi(q, rem, x, 16)
+	md = ql(q, 8, qi(q, +, qi(q, +, qi(q, *, se, 8), sh), hi)); sc = qi(q, &, md, 15); mc = qi(q, >>>, md, 4)
+	a = qi(q, *, se, 32); c = ql(q, 8, qi(q, +, qi(q, +, qi(q, +, a, qi(q, *, hi, 16)), of), 16))
+	c = qb(q, c, sh, 2); s = qF(q, 80, 16); mn = qF(q, 82, 16)
+	sc = qv(q, sc, false); mc = qv(q, mc, false); c = qv(q, c, false)
+	a = qo(q, *, qo(q, *, s, sc), c)
+	qo(q, -, a, qo(q, *, mn, mc))
+end
+
+function Recipe.dequant_q3k(q)
+	x = qx(q); b = qi(q, div, x, 16); a = qi(q, -, b, 8); lo = qc(q, <, b, 8)
+	ls = ql(q, 8, qi(q, +, qs(q, lo, b, a), 96)); ls = qb(q, ls, qs(q, lo, 0, 4), 4)
+	hs = ql(q, 8, qi(q, +, qi(q, rem, b, 4), 104)); hs = qb(q, hs, qi(q, *, qi(q, div, b, 4), 2), 2)
+	sc = qi(q, -, qi(q, |, ls, qi(q, <<, hs, 4)), 32)
+	a = qi(q, *, qi(q, div, x, 128), 32); wi = qi(q, rem, x, 32)
+	c = ql(q, 8, qi(q, +, qi(q, +, a, wi), 32)); c = qb(q, c, qi(q, *, qi(q, div, qi(q, rem, x, 128), 32), 2), 2)
+	sg = qb(q, ql(q, 8, wi), qi(q, div, x, 32), 1); c = qi(q, -, c, qs(q, sg, 0, 4))
+	s = qF(q, 108, 16); sc = qv(q, sc, true); c = qv(q, c, true)
+	qo(q, *, qo(q, *, s, sc), c)
+end
+
+Recipe.dequant_q8k(q) = (c = qv(q, qe(q, ql(q, 8, qi(q, +, qx(q), 4)), 8), true); qo(q, *, qF(q, 0, 32), c))
+
+function Recipe.dequant_iq4(q, L::Iq4Layout)
+	x = qx(q); s = qF(q, 0, 16); m = L.man
+	if L.xs
+		b = qi(q, div, x, 32); h = ql(q, 16, 2)
+		lo = ql(q, 8, qi(q, +, qi(q, div, b, 2), 4)); lo = qb(q, lo, qi(q, *, qi(q, rem, b, 2), 4), m)
+		h = qi(q, <<, qb(q, h, qi(q, *, b, 2), L.sign + 1), m)
+		e = qi(q, -, qi(q, |, lo, h), 1 << (L.exp - 1))
+		pk = ql(q, 8, qi(q, +, qi(q, +, qi(q, *, b, 16), qi(q, rem, x, 16)), 8))
+		c = qb(q, pk, qs(q, qc(q, <, qi(q, rem, x, 32), 16), 0, 4), m)
+	else
+		pk = ql(q, 8, qi(q, +, qi(q, rem, x, 16), 2)); c = qb(q, pk, qs(q, qc(q, <, x, 16), 0, 4), m); e = 1
+	end
+	l = qv(q, qt(q, L.table_name, L.table, c), true); e = qv(q, e, true)
+	qo(q, *, qo(q, *, s, e), l)
+end
+
+function Recipe.dequant_nf4(q, bl, tn, t, sn, s)
+	x = qx(q); p = ql(q, 8, qi(q, div, x, 2)); c = qb(q, p, qi(q, *, qi(q, rem, x, 2), 4), 4)
+	l = qvt(q, tn, t, c); qo(q, *, l, qvt(q, sn, s, qi(q, div, x, bl)))
+end
 end
 
 # ==== IRB ====
 @sec IRB begin
 # recipe.rs 4114-5234: pointers, quantized decoders, model load, emit, loss/seed, AdamW, loss IR, loops. Budget 36,000. Parity: IR text.
+# IR builders print to an IO; `i` is Rust's 0-based node index. Loop bodies come last: emit_fixed_loop(io, i, name, n, (io, p) -> …).
+# Uses IRA backend_template pointer_type barrier ptr_gep prune_internal_definitions emit_fixed_primitives(m, b, matrix, reverse, training);
+# QUANT spec(::StorageFormat) → nothing | s (s.codec s.block), nf4_codebook, Recipe.QUANT.codec_quantization(codec) → q (q.name q.block
+# q.stride q.native), Recipe.QUANT.native_table(q.native) → nothing | (name, definition), Recipe.QUANT.native_decode(q.native, ops) → value;
+# QIR dequant_nf4, Recipe.QIR.NativeQuantOps(globals, ir, backend, ::NativePrecision, next) with fields globals ir.
+kern(b) = b == Amd ? "protected amdgpu_kernel " : "protected ptx_kernel "
+const TID = "%tid = call i32 @global_id()\n"
+i32c(n, m) = n > typemax(Int32) ? err(m) : n
+"Grid-stride loop head: `x.loop` phi over `v` from `a` (block `f`), back edge from `st`, body label `bd`."
+lp(x, t, a, f, n; nx="next", st="step", bd="step", v="p") =
+	"br label %$x.loop\n$x.loop:\n%$x.$v = phi $t [ $a, %$f ], [ %$x.$nx, %$x.$st ]\n%$x.more = icmp ult $t %$x.$v, $n\nbr i1 %$x.more, label %$x.$bd, label %$x.done\n$x.$bd:\n"
+tl(x; t="i32", s="%threads", nx="next", v="p") = "%$x.$nx = add $t %$x.$v, $s\nbr label %$x.loop\n$x.done:\n"
+bl(x, l) = "br label %$x.$l\n$x.$l:\n"
+hx(v) = "0x" * uppercase(string(reinterpret(UInt64, Float64(v)); base=16, pad=16))
+"State calls, `name op args…` per `;`: op sel → select, o* → i1 compare; bare names get `%X.`. Returns the last value."
+function dsl(io, X, t, s)
+	f(a) = isletter(a[1]) ? "%$X.$a" : a; n = ""
+	for l in split(s, ';')
+		n, o, a... = split(l)
+		print(io, "%$X.$n = ", o == "sel" ? "select i1 $(f(a[1])), $t $(f(a[2])), $t $(f(a[3]))" :
+			"call $(o[1] == 'o' ? "i1" : t) @recipe.state.$o($(join(("$t " * f(x) for x in a), ", ")))", "\n")
+	end
+	"%$X.$n"
+end
+Recipe.type_literal(t, v) = t == "double" ? hx(v) : t == "float" ? hx(Float32(v)) : isinteger(v) ? string(rs(Int64, v)) : fmtd(v)
+Recipe.native_literal(c::Compute, t, v) = t in ("double", "float") ? type_literal(t, v) : t == "half" ? "0xH" * uppercase(string(pack(c, v); base=16, pad=4)) : string(pack(c, v))
+Recipe.integer_argument(v, r) = (require(isfinite(v) && isinteger(v) && typemin(Int32) <= v <= typemax(Int32), "native $r is not an integer"); Int32(v))
+Recipe.normalize_mode(v) = (i = integer_argument(v, "normalization mode"); 0 <= i <= 3 ? NormalizeMode(i) : err("normalization mode is unsupported"))
+Recipe.alignment(t) = t == "double" ? 8 : t in ("float", "i32") ? 4 : t == "i16" ? 2 : 1
+Recipe.loss_threshold(c, t) = native_literal(c, t, Float64(MT["huber-threshold"]))
+Recipe.accumulate_owned(g, v, t, P, x) = (a = alignment(t); "%$x.prior = load $t, $P $g, align $a\n%$x.sum = call $t @recipe.add($t %$x.prior, $t $v)\nstore $t %$x.sum, $P $g, align $a\n")
+foc(p, g, h, o, e) = "probability sigmoid $p;target.class oge $g $h;one.probability sub $o probability;correct.raw sel target.class probability one.probability;correct.low olt correct.raw $e;correct sel correct.low $e correct.raw;incorrect sub $o correct"
+function Recipe.emit_loss_value(io, l::LossFunction, c, t, p, g, th)
+	L(v) = native_literal(c, t, v); o, e, h, k = L(1.0), L(eps()), L(0.5), l.c
+	dsl(io, "loss", t, "difference sub $p $g")
+	dsl(io, "loss", t, k <= 1 ? "scaled div difference normalizer;square mul scaled scaled" :
+		k == 2 ? "square mul difference difference;absolute abs difference;small ole absolute $th;half.square mul square $h;half.threshold mul $th $h;large.base sub absolute half.threshold;large mul $th large.base;huber sel small half.square large" :
+		k == 3 ? "mae abs difference" :
+		k == 4 ? (u = L(below_one(c, 1.0 - eps())); "probability.raw sigmoid $p;probability.low olt probability.raw $e;probability.floor sel probability.low $e probability.raw;probability.high ogt probability.floor $u;probability sel probability.high $u probability.floor;log.probability log probability;one.probability sub $o probability;log.one.probability log one.probability;first mul $g log.probability;one.target sub $o $g;second mul one.target log.one.probability;cross.sum add first second;cross neg cross.sum") :
+		k == 6 ? foc(p, g, h, o, e) * ";incorrect.square mul incorrect incorrect;log.correct log correct;focal.product mul incorrect.square log.correct;focal neg focal.product" :
+		err("native loss $k is unsupported"))
+end
+function Recipe.emit_loss_gradient(io, l::LossFunction, c, t, p, g, th, lv, rows)
+	L(v) = native_literal(c, t, v); z, o, e, h, k = L(0.0), L(1.0), L(eps()), L(0.5), l.c
+	dsl(io, "seed", t, "difference sub $p $g"); print(io, "%seed.rows = call $t @recipe.state.from.u32(i32 $rows)\n")
+	dsl(io, "seed", t, k == 0 ? "twice add difference difference;mse div twice rows" :
+		k == 1 ? "rmse.denominator mul rows $lv;rmse.zero oeq $lv $z;rmse.divided div difference rmse.denominator;rmse sel rmse.zero $z rmse.divided" :
+		k == 2 ? "huber.negative.threshold neg $th;huber.low olt difference huber.negative.threshold;huber.high ogt difference $th;huber.lower sel huber.low huber.negative.threshold difference;huber.clamped sel huber.high $th huber.lower;huber div huber.clamped rows" :
+		k == 3 ? "mae.negative olt difference $z;mae.positive ogt difference $z;mae.upper sel mae.positive $o $z;mae.sign sel mae.negative $(L(-1.0)) mae.upper;mae div mae.sign rows" :
+		k == 4 ? "probability sigmoid $p;cross.difference sub probability $g;cross div cross.difference rows" :
+		k == 6 ? foc(p, g, h, o, e) * ";log.correct log correct;focal.first mul $(L(2.0)) incorrect;focal.first.value mul focal.first log.correct;focal.square mul incorrect incorrect;focal.second div focal.square correct;focal.by.correct sub focal.first.value focal.second;focal.sigmoid.derivative mul probability one.probability;focal.negative.direction neg focal.sigmoid.derivative;focal.direction sel target.class focal.sigmoid.derivative focal.negative.direction;focal.chain mul focal.by.correct focal.direction;focal div focal.chain rows" :
+		err("native loss $k is unsupported"))
+end
+function Recipe.emit_pointers(m::NativeModelIr, b, i, p::NodePlan, r::Bool, io::IO)
+	x, n, L = "n$i", p.node, m.layout
+	g(a, o, s) = (print(io, ptr_gep(b, a, o, "$x.$s")); "%$x.$s")
+	s = n.source >= 0 ? g("values", L.values[n.source+1], "source") : "%samples"
+	d = n.second >= 0 ? g("values", L.values[n.second+1], "second") : s
+	g("values", p.value, "value"); g("contexts", p.context, "context"); r && g("adjoints", p.adjoint, "delta")
+	g("weights", checked_mul(n.offset, bytes(m.precision.model), "native parameter offset"), "weights")
+	a = r && n.source >= 0 ? g("adjoints", L.adjoints[n.source+1], "source.adjoint") : "%input_adjoint"
+	ModelPointers(s, d, "%$x.value", "%$x.context", "%$x.delta", "%$x.weights", a, r && n.second >= 0 ? g("adjoints", L.adjoints[n.second+1], "second.adjoint") : a)
+end
+"Stored weight → (spec, quantization)."
+qf(s) = (p = spec(s.format); p === nothing && err("native quantized format $(Int(s.format.code)) is unavailable"); (p, Recipe.QUANT.codec_quantization(p.codec)))
+nf(q) = q.name == "q4_nf"
+nfc(s) = nf4_codebook(s.codebook, s.count, length(s.bytes))
+function qdef(io, m, b, nm, h, dec)
+	o = Recipe.QIR.NativeQuantOps("", "", b, m.precision, 0); r = dec(o); T = m.precision.model_type
+	print(io, o.globals, "define internal $T @recipe_model_quantized_$nm($(pointer_type(b)) %matrix, i32 %row, i32 %column, i32 %columns) #1 {\nentry:\n", h, o.ir, "ret $T $r\n}\n")
+end
+function qdecs(m, b)
+	io, seen, tabs, P = IOBuffer(), [], [], pointer_type(b)
+	for (i, p) in enumerate(m.plans)
+		s = p.stored; s === nothing && continue
+		c, q = qf(s)
+		if nf(q)
+			k, tb, sc = nfc(s); x = "q4_nf_n$(i-1)"
+			qdef(io, m, b, x, "%block = getelementptr inbounds i8, $P %matrix, i32 0\n%local = zext i32 %column to i64\n", o -> dequant_nf4(o, k, x * "_table", tb, x * "_scales", sc))
+		elseif c.codec ∉ seen
+			t = Recipe.QUANT.native_table(q.native); k = q.block
+			t === nothing || t[1] in tabs || (print(io, t[2]); push!(tabs, t[1]))
+			qdef(io, m, b, q.name, "%blocks = udiv i32 %columns, $k\n%row.base = mul i32 %row, %blocks\n%block.local = udiv i32 %column, $k\n%block.index = add i32 %row.base, %block.local\n%block.offset = mul i32 %block.index, $(q.stride)\n%block = getelementptr inbounds i8, $P %matrix, i32 %block.offset\n%local.i32 = urem i32 %column, $k\n%local = zext i32 %local.i32 to i64\n", o -> Recipe.QUANT.native_decode(q.native, o))
+			push!(seen, c.codec)
+		end
+	end
+	String(take!(io))
+end
+function mload(m, b)
+	m.storage_bytes == 0 && return ""
+	P, T, f, io = pointer_type(b), m.precision.model_type, "entry", IOBuffer()
+	print(io, "define $(kern(b))void @recipe_model_load($P %weights, $P %storage, i32 %threads) #0 {\nentry:\n", TID)
+	for (i, p) in enumerate(m.plans)
+		s = p.stored; s === nothing && continue
+		c, q = qf(s); x = "load.n$(i-1)"
+		nm, k = nf(q) ? ("$(q.name)_n$(i-1)", nfc(s)[1]) : (q.name, c.block)
+		n = i32c(s.count, "native quantized weight count exceeds i32"); w = i32c(cld(n, k) * k, "native quantized block count exceeds i32")
+		print(io, lp(x, "i32", "%tid", f, n), "%$x.storage = getelementptr i8, $P %storage, i32 $(p.storage_offset)\n%$x.index = add i32 %$x.p, $(p.node.offset)\n%$x.weights = getelementptr $T, $P %weights, i32 %$x.index\n%$x.value = call $T @recipe_model_quantized_$nm($P %$x.storage, i32 0, i32 %$x.p, i32 $w)\nstore $T %$x.value, $P %$x.weights, align $(alignment(T))\n", tl(x), barrier(b))
+		f = "$x.done"
+	end
+	print(io, "ret void\n}\n"); String(take!(io))
+end
+"NativeModelIr::emit(backend, matrix, loss) → module IR."
+function Recipe.emit_model(m::NativeModelIr, b, mx, l::LossFunction)
+	s = m.schedule
+	t = foldl((t, (k, v)) -> replace(t, "RECIPE_$k" => string(v)), ("WORKGROUP_SIZE" => s.block, "REGISTER_M" => s.register_m, "REGISTER_N" => s.register_n,
+		"REGISTER_COUNT" => s.register_count, "FRAGMENT_K" => s.fragment_k, "CHUNK_K" => s.chunk_k, "CHUNK_VALUES" => s.chunk_values,
+		"CHUNK_BIAS_VALUES" => s.chunk_bias_values, "SCRATCH_ROW_MASK" => NATIVE_SCRATCH_ROW_VALUES - 1, "SCRATCH_ROW_CLEAR" => -NATIVE_SCRATCH_ROW_VALUES,
+		"GRADIENT_SCRATCH_BASE" => s.scratch_base); init=backend_template(b, m.precision, mx))
+	t *= qdecs(m, b); t *= mload(m, b); x = mx !== nothing
+	fi, ft, rv = (emit_fixed_primitives(m, b, x, r, u) for (r, u) in ((false, false), (false, true), (true, false)))
+	prune_internal_definitions(t * kernels(m, b, l, fi, ft, rv))
+end
+clr(P, a, n, l, f) = (x = "clear.$l"; "%$x.start = zext i32 %tid to i64\n%$x.stride = zext i32 %threads to i64\n" * lp(x, "i64", "%$x.start", f, n) *
+	"%$x.ptr = getelementptr i8, $P %$a, i64 %$x.p\nstore i8 0, $P %$x.ptr, align 1\n" * tl(x; t="i64", s="%$x.stride"))
+"Forward bodies, forward kernel and epoch kernel around the emitted primitives (inference fi, training ft, reverse rv)."
+function kernels(m, b, l, fi, ft, rv)
+	pr = m.precision; P, M, S, B = pointer_type(b), pr.model_type, pr.state_type, bytes(pr.model)
+	fa = "$P %samples, $P %weights, $P %values, $P %contexts, i32 %rows, i32 %threads"
+	h(n) = "define internal void @recipe_model_$(n)_forward_body($fa) #1 {\nentry:\n$TID"
+	gb = checked_mul(length(m.graph.parameters), B, "native gradient clear bytes")
+	ib = checked_mul(checked_mul(m.rows, elements(m.graph.input), "native input clear elements"), B, "native input clear bytes")
+	ea = join([["$P %$a" for a in split("samples targets weights frozen moments variances gradient metrics input_adjoint values contexts adjoints")]
+		"i32 %rows"; "i32 %threads"; ["$S %$a" for a in split("rate beta1 beta2 beta1.power beta2.power epsilon decay")]; "i32 %step"], ", ")
+	io = IOBuffer()
+	print(io, h("inference"), fi, "ret void\n}\n", h("training"), ft, "ret void\n}\n", "define $(kern(b))void @recipe_model_forward($fa) #0 {\nentry:\ncall void @recipe_model_inference_forward_body($fa)\nret void\n}\n",
+		"define $(kern(b))void @recipe_model_epoch($ea) #0 {\nentry:\n$TID", clr(P, "gradient", gb, "gradient", "entry"), clr(P, "adjoints", m.layout.adjoints_bytes, "adjoints", "clear.gradient.done"),
+		clr(P, "input_adjoint", ib, "input", "clear.adjoints.done"), barrier(b), "\ncall void @recipe_model_training_forward_body($fa)\n\n")
+	seed(io, m, b, l, M, pr.state, S, P, alignment(M), alignment(S)); print(io, barrier(b), rv)
+	adamw(io, m, M, pr.state, S, P, alignment(M), alignment(S)); print(io, "ret void\n}\n")
+	String(take!(io))
+end
+fm(M, S, P, ma, a, x) = "%$x.model = load $M, $P %$x.ptr, align $ma\n%$a = call $S @recipe.state.from.model($M %$x.model)\n"
+function seed(io, m, b, l, M, SP, S, P, ma, sa)
+	n = checked_mul(m.rows, elements(m.graph.output), "native loss items")
+	isempty(m.plans) && err("native model has no output node")
+	q, z, k = m.plans[end], native_literal(SP, S, 0.0), l.c
+	ld(x, a) = "%$x.$a.ptr = getelementptr $M, $P %$(a == "target" ? "targets" : "prediction"), i32 %$x.p\n" * fm(M, S, P, ma, "$x.$a", "$x.$a")
+	print(io, "%prediction.base = getelementptr i8, $P %values, i32 $(q.value)\n%prediction = bitcast $P %prediction.base to $P\n%metric.ptr = getelementptr $S, $P %metrics, i32 0\n%loss.leader = icmp eq i32 %tid, 0\nbr i1 %loss.leader, label %loss.entry, label %loss.wait\nloss.entry:\n%loss.items = call $S @recipe.state.from.u32(i32 $n)\n",
+		k <= 1 ? "%loss.normalizer = call $S @recipe.state.sqrt($S %loss.items)\n" : "",
+		"br label %loss.step\nloss.step:\n%loss.p = phi i32 [ 0, %loss.entry ], [ %loss.next, %loss.item ]\n%loss.mean = phi $S [ $z, %loss.entry ], [ %loss.mean.next, %loss.item ]\n%loss.more = icmp ult i32 %loss.p, $n\nbr i1 %loss.more, label %loss.item, label %loss.store\nloss.item:\n",
+		ld("loss", "prediction"), ld("loss", "target"))
+	th = loss_threshold(SP, S); v = emit_loss_value(io, l, SP, S, "%loss.prediction", "%loss.target", th)
+	k > 1 && (v = dsl(io, "loss", S, "contribution div $v items"))
+	print(io, "%loss.mean.next = call $S @recipe.state.add($S %loss.mean, $S $v)\n%loss.next = add i32 %loss.p, 1\nbr label %loss.step\nloss.store:\n%loss.value = call $S @recipe.state.",
+		k == 1 ? "sqrt($S %loss.mean" : "add($S %loss.mean, $S $z", ")\nstore $S %loss.value, $P %metric.ptr, align $sa\nbr label %loss.wait\nloss.wait:\n")
+	k == 1 && print(io, barrier(b), "%loss.value.shared = load $S, $P %metric.ptr, align $sa\n")
+	print(io, "%adjoint.base = getelementptr i8, $P %adjoints, i32 $(q.adjoint)\n%adjoint = bitcast $P %adjoint.base to $P\n", lp("seed", "i32", "%tid", "loss.wait", n), ld("seed", "pred"), ld("seed", "target"))
+	g = emit_loss_gradient(io, l, SP, S, "%seed.pred", "%seed.target", th, k == 1 ? "%loss.value.shared" : z, string(n))
+	print(io, "%seed.model = call $M @recipe.model.from.state($S $g)\n%seed.ptr = getelementptr $M, $P %adjoint, i32 %seed.p\nstore $M %seed.model, $P %seed.ptr, align $ma\n", tl("seed"))
+end
+function adamw(io, m, M, SP, S, P, ma, sa)
+	n = i32c(length(m.graph.parameters), "native parameter count exceeds i32")
+	o, x = native_literal(SP, S, 1.0), "optimizer"
+	print(io, bl(x, "entry"), "%$x.base = add i32 0, %tid\n", lp(x, "i32", "%$x.base", "$x.entry", n; st="advance"),
+		("%$x.$a.ptr = getelementptr $t, $P %$c, i32 %$x.p\n" for (a, t, c) in (("frozen", "i8", "frozen"), ("gradient", M, "gradient"), ("moment", S, "moments"), ("variance", S, "variances"), ("weight", M, "weights")))...,
+		"%$x.frozen.value = load i8, $P %$x.frozen.ptr, align 1\n%$x.is.frozen = icmp ne i8 %$x.frozen.value, 0\nbr i1 %$x.is.frozen, label %$x.advance, label %$x.update\n$x.update:\n",
+		fm(M, S, P, ma, "$x.gradient.value", "$x.gradient"), "%$x.moment.old = load $S, $P %$x.moment.ptr, align $sa\n%$x.variance.old = load $S, $P %$x.variance.ptr, align $sa\n", fm(M, S, P, ma, "$x.weight.value", "$x.weight"))
+	dsl(io, x, S, "one.beta1 sub $o %beta1;one.beta2 sub $o %beta2;moment.part mul %beta1 moment.old;gradient.part mul one.beta1 gradient.value;moment.new add moment.part gradient.part;gradient.square mul gradient.value gradient.value;variance.part mul %beta2 variance.old;gradient.variance mul one.beta2 gradient.square;variance.new add variance.part gradient.variance")
+	print(io, "store $S %$x.moment.new, $P %$x.moment.ptr, align $sa\nstore $S %$x.variance.new, $P %$x.variance.ptr, align $sa\n")
+	dsl(io, x, S, "m.correct sub $o %beta1.power;v.correct sub $o %beta2.power;m.hat div moment.new m.correct;v.hat div variance.new v.correct;root sqrt v.hat;denominator add root %epsilon;direction div m.hat denominator;decay mul %decay weight.value;total add direction decay;change mul %rate total;next.state sub weight.value change")
+	print(io, "%$x.next.weight = call $M @recipe.model.from.state($S %$x.next.state)\nstore $M %$x.next.weight, $P %$x.weight.ptr, align $ma\n", bl(x, "advance"), tl(x))
+end
+function Recipe.emit_partitioned_loop(io::IO, i, nm, s::PartitionedLoop, body)
+	x, t, P, z, G = "n$i.$nm.partition", s.value_type, s.pointer_type, s.zero, s.gradients
+	require(s.partitions != 0 && s.columns != 0, "native partitioned loop is empty")
+	require(all(g[1] < s.columns for g in G), "native partitioned loop parameter is out of range")
+	N(v, r) = i32c(v, "$r exceeds i32")
+	w, e = N(s.count ÷ s.partitions, "native partition span"), N(s.count % s.partitions, "native partition remainder")
+	np, nc, a = N(s.partitions, "native partition count"), N(s.columns, "native partition columns"), alignment(t)
+	print(io, bl(x, "entry"), lp(x, "i32", "%tid", "$x.entry", np; nx="advance", bd="body", v="t"), "%$x.t.plus = add i32 %$x.t, 1\n",
+		("%$x.$k.short = icmp ult i32 %$x.$v, $e\n%$x.$k.extra = select i1 %$x.$k.short, i32 %$x.$v, i32 $e\n%$x.$k.whole = mul i32 %$x.$v, $w\n%$x.$k = add i32 %$x.$k.whole, %$x.$k.extra\n" for (k, v) in (("first", "t"), ("limit", "t.plus")))...,
+		"%$x.row = mul i32 %$x.t, $nc\nbr label %$x.inner\n$x.inner:\n%$x.p = phi i32 [ %$x.first, %$x.body ], [ %$x.p.next, %$x.fold ]\n",
+		("%$x.sum.$q = phi $t [ $z, %$x.body ], [ %$x.sum.$q.next, %$x.fold ]\n" for (q, _) in G)...,
+		"%$x.inner.more = icmp ult i32 %$x.p, %$x.limit\nbr i1 %$x.inner.more, label %$x.inner.body, label %$x.store\n$x.inner.body:\n")
+	body(io, "%$x.p")
+	print(io, bl(x, "fold"), ("%$x.sum.$q.next = call $t @recipe.add($t %$x.sum.$q, $t $v)\n" for (q, v) in G)..., "%$x.p.next = add i32 %$x.p, 1\nbr label %$x.inner\n$x.store:\n")
+	for c in 0:nc-1
+		j = findfirst(g -> g[1] == c, G)
+		print(io, "%$x.index.$c = add i32 %$x.row, $c\n%$x.column.$c = getelementptr inbounds $t, $P $(s.scratch), i32 %$x.index.$c\nstore $t $(j === nothing ? z : "%$x.sum.$(G[j][1])"), $P %$x.column.$c, align $a\n")
+	end
+	print(io, bl(x, "step"), tl(x; nx="advance", v="t"))
+end
+function Recipe.emit_fixed_loop(io::IO, i, nm, n, body)
+	x = "n$i.$nm"; i32c(n, "native $nm loop count exceeds i32")
+	print(io, bl(x, "entry"), lp(x, "i32", "%tid", "$x.entry", n; bd="body")); body(io, "%$x.p"); print(io, bl(x, "step"), tl(x))
+end
 end
 
 # ==== TOOL ====
 @sec TOOL begin
-# recipe.rs 5235-5606, 14872-15439: artifact cache, clang/llc/ld calls (no CPU), compile_model, tiles, geometry. Budget 26,000. Parity: commands, tiles.
+# recipe.rs 5235-5606, 14872-15439: artifact cache, clang/llc calls (no CPU), compile_model, tiles, geometry. Budget 26,000. Parity: commands, tiles.
+# Calls stubs validate_target artifact_extension native_model_ir emit_model loss_name narrow integer_argument, and
+# layout_storage(::NativeModelIr) for Rust NativeModelIr::storage. u32 math runs in Int128, usize math in UInt64 (release
+# build: next_multiple_of wraps); u32 results are UInt32. Resources = (shared, max_block) and Geometry = (groups, block)
+# NamedTuples; Rust Geometry::threads is Recipe.TOOL.gthreads. compile_native_artifact(…; x) takes the runner (Cmd, role, key) → stderr.
+const SERIAL = Threads.Atomic{Int}(0)
+W(x) = Int128(x)
+U(x) = UInt64(x)
+u(x, m) = x > 0xffffffff ? err(m) : Int(x)
+cm(a, b, r) = ((p, o) = Base.mul_with_overflow(U(a), U(b)); o ? err("$r overflows") : p)
+ca(a, b, r) = ((p, o) = Base.add_with_overflow(U(a), U(b)); o ? err("$r overflows") : p)
+nw(v, r) = narrow(Int(min(U(v), U(typemax(Int)))), r)
+ioe(e) = e isa Base.IOError ? (c = -e.code; "$(Libc.strerror(c)) (os error $c)") : e isa SystemError ? "$(Libc.strerror(e.errnum)) (os error $(e.errnum))" : sprint(showerror, e)
+io(f, m) = try f() catch e; e isa RecipeError ? rethrow() : err("$m: $(ioe(e))") end
+mr(k, m) = (v = get(MR, k, nothing); v === nothing ? err(m) : string(v))
+
+function Recipe.native_artifact_directory(k)
+	require(!isempty(k) && k ∉ (".", "..") && !occursin('/', k) && !occursin('\\', k), "native artifact key is not a single path component")
+	h = get(ENV, "HOME", nothing); h === nothing && err("home directory is absent")
+	joinpath(h, ".cache", "recipe", "native", k)
+end
+"FNV-1a over (u64 LE length, bytes) of the version tag, the target label and the IR."
+function Recipe.native_artifact_key(t::BackendTarget, ir)
+	h = 0xcbf29ce484222325
+	for p in ("recipe-native-v2", t.architecture, ir), b in Iterators.flatten((reinterpret(UInt8, [htol(U(ncodeunits(p)))]), codeunits(p)))
+		h = (h ⊻ b) * 0x00000100000001b3
+	end
+	"recipe-native-" * string(h, base=16, pad=16)
+end
+"Rust `{:?}` of a Command."
+cq(c::Cmd) = join(fmts.(c.exec), ' ')
+lossy(b) = (s = String(b); isvalid(s) ? s : map(c -> isvalid(c) ? c : '�', s))
+"Run a compiler; return its trimmed diagnostic stream (resource remarks arrive there)."
+function ncmd(c::Cmd, r, k)
+	debug("native compiler key=$k role=$r command=$(cq(c))")
+	e = IOBuffer()
+	p = try run(pipeline(ignorestatus(c); stdin=devnull, stdout=devnull, stderr=e)) catch x; err("cannot start $r: $(ioe(x))") end
+	d = String(strip(lossy(take!(e))))
+	success(p) ? d : err("$r failed: $d")
+end
+"`occupancy` is resident waves per SIMD; zero means the cooperative grid could never complete."
+mutable struct KernelResources; name::String; registers::UInt32; scalars::UInt32; occupancy::UInt32 end
+const KF = Dict("VGPRs" => :registers, "TotalSGPRs" => :scalars, "Occupancy [waves/SIMD]" => :occupancy)
+pu(v) = UInt32(occursin(r"^\+?[0-9]+\z", v) ? something(tryparse(UInt32, lstrip(v, '+')), 0) : 0)
+"Parse `-Rpass-analysis=kernel-resource-usage` remarks; unrecognised text yields no entries."
+function Recipe.kernel_resources(d::AbstractString)
+	f = KernelResources[]
+	for l in split(d, '\n')
+		l = chopsuffix(l, "\r"); occursin("kernel-resource-usage", l) || continue
+		i = findlast(" [-", l); b = i === nothing ? l : l[1:prevind(l, first(i))]
+		j = findlast(':', b); j === nothing && continue
+		h, v = b[1:prevind(b, j)], String(strip(b[j+1:end])); a = strip(h[something(findlast(':', h), 0)+1:end])
+		a == "Function Name" ? push!(f, KernelResources(v, 0, 0, 0)) :
+			(s = get(KF, a, nothing)) !== nothing && !isempty(f) && setfield!(f[end], s, pu(v))
+	end
+	f
+end
+Recipe.native_amd_compiler() = mr("hsa-compiler", "AMD native compiler is unavailable")
+Recipe.native_nvidia_compiler() = mr("nvidia-compiler", "NVIDIA native compiler is unavailable")
+Recipe.native_amd_library(n) = mr("hsa-$n-library", "AMD native $n library is unavailable")
+const LB = ("-Xclang", "-mlink-builtin-bitcode", "-Xclang")
+function Recipe.compile_native_artifact(t::BackendTarget, s, o, bc, k; x=ncmd)
+	a = t.architecture
+	if t.backend == Amd
+		# The resource remarks are the only route to the kernel's register allocation, which decides residency.
+		c = [native_amd_compiler(), "-target", "amdgcn-amd-amdhsa", "-mcpu=$a", "-O3", "-nogpulib", "-Rpass-analysis=kernel-resource-usage"]
+		for n in ("device", "clock", "abi", "finite", "math") push!(c, LB..., native_amd_library(n)) end
+		d = mr("hsa-device-library-directory", "AMD native device library directory is unavailable")
+		push!(c, LB..., joinpath(d, "oclc_isa_version_$(replace(a, r"^(gfx)*" => "")).bc"), s, "-o", o)
+		return kernel_resources(x(Cmd(c), "AMD LLVM IR compiler", k))
+	end
+	c = native_nvidia_compiler(); v = mr("nvidia-device-library", "NVIDIA native device library is unavailable")
+	bc === nothing && err("NVIDIA bitcode path is absent")
+	p = "+" * mr("nvidia-ptx", "NVIDIA PTX version is unavailable")
+	x(Cmd([c, "-target", "nvptx64-nvidia-cuda", "-march=$a", "-O2", "-emit-llvm", "-c", "-x", "ir", s, LB..., v, "-o", bc]), "NVIDIA LLVM IR compiler", k)
+	# clang stamps its newest PTX ISA, so llc pins the configured one and every driver at or above it JIT-loads the artifact.
+	g = mr("nvidia-ptx-generator", "NVIDIA PTX generator is unavailable")
+	x(Cmd([g, "-march=nvptx64", "-mcpu=$a", "-mattr=$p", "-O2", bc, "-o", o]), "NVIDIA PTX generator", k)
+	io(() -> write(o, push!(read(o), 0x00)), "cannot terminate native PTX artifact")
+	KernelResources[]
+end
+function Recipe.compile_model(t::BackendTarget, g, p::Compute, l, rows, sc)
+	validate_target(t)
+	m = native_model_ir(g, rows, p, sc); a = t.architecture; e = artifact_extension(t)
+	x = t.backend == Amd && m.schedule.matrix ? (startswith(a, "gfx11") ? Gfx11 : startswith(a, "gfx12") ? Gfx12 : nothing) : nothing
+	ir = emit_model(m, t.backend, x, l)
+	k = native_artifact_key(t, ir); d = native_artifact_directory(k)
+	io(() -> mkpath(d), "cannot create native artifact directory")
+	f = joinpath(d, "artifact.$e"); h = isfile(f)
+	debug("native artifact key=$k target=$a arithmetic=$(label(m.precision.model)) loss=$(loss_name(l)) rows=$rows cache=$(h ? "hit" : "miss") path=$f")
+	if !h
+		st = joinpath(d, ".recipe-native-$(getpid())-$(Threads.atomic_add!(SERIAL, 1))")
+		s, o, b = "$st.ll", "$st.$e", t.backend == Nvidia ? "$st.bc" : nothing
+		try
+			io(() -> write(s, ir), "cannot write native LLVM IR")
+			debug("native source key=$k path=$s")
+			# The cached artifact hides the compiler's view of the kernel, so residency is checked only here.
+			for r in compile_native_artifact(t, s, o, b, k)
+				debug("native kernel $(r.name) registers=$(r.registers) scalars=$(r.scalars) occupancy=$(r.occupancy) waves per SIMD")
+				require(r.occupancy != 0, "native kernel $(r.name) cannot be resident at any workgroup width")
+			end
+			io(() -> Base.Filesystem.rename(o, f), "cannot publish native artifact $f")
+		finally
+			for q in (s, o, b) q === nothing || try rm(q; force=true) catch end end
+		end
+	end
+	r = io(() -> read(f), "cannot read native artifact $f")
+	require(!isempty(r), "native artifact $f is empty")
+	NativeArtifact(t, m.layout, m.precision, r, f, layout_storage(m))
+end
+
+function shape1(n::Node, rows)
+	I, O = n.input, n.output
+	if n.op == PContraction
+		sp = max(Int(integer_argument(n.argument[1], "native contraction kernel")), 1)
+		w = cm(I.channels, sp, "native contraction window"); r = cm(rows, O.length, "native contraction output rows")
+		d = ((r, O.channels, w), (w, O.channels, r), (cm(rows, I.length, "native contraction input rows"), I.channels,
+			cm(O.channels, sp, "native contraction previous terms")), n.parameters)
+	elseif n.op == PScan
+		r = cm(rows, I.length, "native scan projection rows")
+		d = ((r, O.channels, I.channels), (I.channels, O.channels, r), (r, I.channels, O.channels),
+			cm(I.channels, O.channels, "native scan projection parameters"))
+	else
+		return nothing
+	end
+	e(x, s) = Tile((nw(v, "native $s contraction $c") % UInt32 for (v, c) in zip(x, "MNK"))...)
+	NativeContractionShapes(e(d[1], "forward"), e(d[2], "gradient"), e(d[3], "previous"), d[4] % Int)
+end
+Recipe.native_contraction_shapes(g, rows) = Union{Nothing,NativeContractionShapes}[shape1(n, rows) for n in g.nodes]
+function Recipe.native_attention_shared_values(e::Tile, full::Bool)
+	m, n, k = W(e.m), W(e.n), W(e.k)
+	q = u(m * k, "native attention query tile overflows"); y = u(n * k, "native attention key tile overflows")
+	p = u(m * n, "native attention pair tile overflows"); s = "native attention shared values overflow"
+	f, a, b, x = u(2q + 2y + 2p + 3m, s), u(3q + 2y + 2p + m, s), u(2q + 4y + 2p + m, s), u(4q + 2m * m + m, s)
+	UInt32(max(f, a, b, full ? x : 0))
+end
+function Recipe.native_attention_tile(l, w, sv, qt)
+	require(l != 0 && w != 0 && sv != 0 && qt != 0, "native attention tile inputs are empty")
+	l, w, sv = Int(l), Int(w), Int(sv); q = min(l, Int(qt))
+	while true
+		v = W(q) * w; ff, fk, gf, gk, kf, kk = 2v + 3q, 2(w + q), 3v + q, 2w + 2q, 2v + q, 4w + 2q
+		u(max(ff, fk, gf, gk, kf, kk), "native attention tile overflows")
+		y = min(max(sv - ff, 0) ÷ fk, max(sv - gf, 0) ÷ gk, max(sv - kf, 0) ÷ kk)
+		x = u(4v + 2W(q)^2 + q, "native attention matrix tile overflows")
+		y != 0 && (q != l || x <= sv) && return Tile(q, min(y, l), w)
+		(q -= 1) == 0 && err("native attention tile does not fit the device")
+	end
+end
+function att1(n::Node, sv, qt)
+	n.op != PAttention && return nothing
+	h = integer_argument(n.argument[1], "native attention heads") % UInt32
+	c = narrow(n.output.channels, "native attention channels") % UInt32; l = narrow(n.output.length, "native attention length") % UInt32
+	require(c % h == 0, "native attention head partition is invalid")
+	native_attention_tile(l, c ÷ h, sv, qt)
+end
+Recipe.native_attention_tiles(g, sv, qt) = Union{Nothing,Tile}[att1(n, sv, qt) for n in g.nodes]
+Recipe.native_tiles(t, w, r) = ((t, w) = (U(t), U(w)); require(t != 0 && w != 0, "$r is empty"); v = ca(t ÷ w, t % w != 0, r); v > typemax(Int) ? v : Int(v))
+"Chunk partials the k lanes of one job exchange, in model-sized elements (state values × ratio) per chunk."
+function Recipe.native_contraction_partial_per_chunk(m, n, rm, rn, b, ra)
+	m, n, rm, rn, b, ra = Int.((m, n, rm, rn, b, ra))
+	o = u(W(max(m ÷ rm, 1)) * max(n ÷ rn, 1), "native contraction lane count overflows")
+	r = u(W(rm) * rn, "native contraction register tile overflows"); P = "native contraction partial region overflows"
+	s = W(min(o, max(b ÷ 2, 1))) * r; c = W(max(n ÷ rn, 1)) * rn; u(s, P); u(c, P); u(s + c, P)
+	UInt32(u((s + c) * ra, P))
+end
+"Staged operands and the chunk partials share local memory; a tile too wide for one chunk narrows M, then N lanes."
+function Recipe.native_contraction_tile(L::Tile, rm, rn, b, sv, fr, ra, mx::Bool)
+	rm, rn, b, sv, fr, ra = Int.((rm, rn, b, sv, fr, ra)); Lm, Ln, Lk = Int(L.m), Int(L.n), Int(L.k)
+	require(rm != 0 && rn != 0 && b != 0 && fr != 0 && ra != 0, "native contraction tile inputs are empty")
+	if mx
+		v = b ÷ 32; require(v != 0, "native matrix contraction has no wave")
+		m = u(W(v) * 16, "native matrix contraction M tile overflows"); n = max(b ÷ 2, 32)
+		o = sv ÷ u(W(m) + n, "native matrix contraction tile width overflows")
+		k = min(u(W(cld(Lk, fr)) * fr, "native matrix contraction K tile overflows"), o - o % fr)
+		require(k != 0, "native matrix contraction tile does not fit the device")
+		return Tile(m, n, k)
+	end
+	ln = min(cld(Ln, rn), max(isqrt(b), 1)); wm = cld(Lm, rm); lm = min(wm, b ÷ ln)
+	while true
+		m = u(W(lm) * rm, "native contraction M tile overflows"); n = u(W(ln) * rn, "native contraction N tile overflows")
+		sk = sv ÷ u(W(m) + n, "native contraction tile width overflows")
+		o = min(sk, u(W(sv ÷ Int(native_contraction_partial_per_chunk(m, n, rm, rn, b, ra))) * fr, "native contraction partial K overflows"))
+		# Whole chunks per multi-tile walk; a walk staged in one tile keeps its exact length.
+		o >= Lk && return Tile(m, n, Lk)
+		o >= fr && return Tile(m, n, o - o % fr)
+		if lm > 1
+			lm -= 1
+		else
+			ln > 1 || err("native contraction tile does not fit the device"); ln -= 1; lm = min(wm, b ÷ ln)
+		end
+	end
+end
+function Recipe.native_contraction_shared_values(e::Tile, rm, rn, b, fr, ra, mx::Bool)
+	t = W(e.m) + e.n; M = "native contraction shared values overflow"; u(t, M); s = u(t * e.k, M)
+	mx && return UInt32(s)
+	c = cld(Int(e.k), Int(fr)); p = native_contraction_partial_per_chunk(e.m, e.n, rm, rn, b, ra)
+	UInt32(max(s, u(W(c) * p, "native contraction partial region overflows")))
+end
+"Gradient values plus split-K scratch: one row per K partition, rows aligned to NATIVE_SCRATCH_ROW_VALUES."
+function Recipe.native_gradient_values(P, cs)
+	S = U(NATIVE_SCRATCH_ROW_VALUES); a(x) = (x = U(x); x % S == 0 ? x : x + (S - x % S)); z = U(0)
+	for c in cs
+		c === nothing && continue
+		g, h = c.gradient_shape, c.gradient
+		sp = max(min(cld(U(g.k), min(NATIVE_SPLIT_SPAN, NATIVE_MATRIX_SPLIT_SPAN)), NATIVE_K_PARTITIONS), 1)
+		j = cm(native_tiles(g.m, h.m, "native split-K M tiles"), native_tiles(g.n, h.n, "native split-K N tiles"), "native split-K jobs")
+		nw(cm(j, sp, "native split-K tasks"), "native split-K tasks")
+		sp > 1 && (z = max(z, cm(sp, a(c.parameters), "native split-K scratch")))
+	end
+	v = ca(a(P), z, "native gradient and split-K scratch"); nw(v, "native gradient and split-K scratch"); Int(v)
+end
+gthreads(g) = (t = W(g.groups) * g.block; t == 0 || t > 0xffffffff ? err("GPU launch size overflows") : UInt32(t))
+G(c, b) = (groups=UInt32(c), block=UInt32(b))
+function Recipe.geometry(cus, wave, wg, lds, gpc, r)
+	require(wave != 0 && wave <= wg && wave <= r.max_block, "GPU wave exceeds kernel workgroup")
+	w = min(gpc, wg ÷ wave, r.max_block ÷ wave); require(w != 0, "GPU has no resident wave")
+	b = u(W(w) * wave, "GPU workgroup size overflows"); require(r.shared <= lds, "GPU tile exceeds local memory"); G(cus, b)
+end
+function Recipe.amd_resources(cus, wave, wg, lds, ws, r)
+	b = u(W(wave) * ws, "AMD workgroup size overflows")
+	require(wave != 0 && b <= wg && b <= r.max_block && ws != 0, "AMD workgroup geometry is invalid")
+	require(r.shared <= lds, "AMD workgroup exceeds local memory"); G(cus, b)
+end
+Recipe.nvidia_resources(cus, wave, wg, bl, sl, wpc, r) = (require(r.shared <= bl, "Nvidia tile exceeds workgroup shared memory"); geometry(cus, wave, wg, sl, wpc, r))
 end
 
 # ==== BUNDLE ====
 @sec BUNDLE begin
 # recipe.rs 5751-6893 (mod bundle): .ogdl save/load/restore, artifact key, run_infer. Budget 32,000. Parity: bundle bytes.
+# Uses QUANT decompress(::StorageFormat, bytes::Vector{UInt8}, codebook::Vector{Float64}, count) → Vector{Float64},
+# GRAPH refresh_storage (encode_graph_storage). Rust FromStr/from_utf8/io::Error texts are replicated for error parity.
+const H = "recipe-native-model"
+# Rust io::Error Display
+oe(e) = (n = e isa SystemError ? e.errnum : e isa Base.IOError ? -e.code : 0; n > 0 ? "$(Libc.strerror(n)) (os error $n)" : sprint(showerror, e))
+# Rust unsigned FromStr (T = Int stands for usize), f64 FromStr; errors read "invalid <role>: <ParseError>"
+function pu(s, ::Type{T}, r) where {T}
+	isempty(s) && err("invalid $r: cannot parse integer from empty string")
+	t = s[1] == '+' && ncodeunits(s) > 1 ? SubString(s, 2) : s
+	all(c -> '0' <= c <= '9', t) || err("invalid $r: invalid digit found in string")
+	v = tryparse(T, t); v === nothing ? err("invalid $r: number too large to fit in target type") : v
+end
+const FRX = r"^[+-]?(?:inf|infinity|nan|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:e[+-]?[0-9]+)?)$"i
+# Julia rejects literals that round to 0 or ±Inf; Rust returns them
+pu(s, ::Type{Float64}, r) = isempty(s) ? err("invalid $r: cannot parse float from empty string") :
+	occursin(FRX, s) ? (x = tryparse(Float64, s); x === nothing && (x = Float64(parse(BigFloat, s))); isnan(x) && s[1] == '-' ? -NaN : x) :
+	err("invalid $r: invalid float literal")
+va(x, T, r) = x === nothing ? err("$r is absent") : pu(x, T, r)
+vs(x, T, r) = T[pu(v, T, r) for v in split(x)]
+function unhex(v, r)
+	require(iseven(ncodeunits(v)), "$r has an odd hexadecimal width")
+	try return hex2bytes(v) catch end
+	b = codeunits(v)
+	map(1:2:length(b)) do i
+		h = String(b[i:i+1]); occursin(r"^\+?[0-9a-fA-F]+$", h) ? parse(UInt8, lstrip(h, '+'); base=16) : err("invalid $r: invalid digit found in string")
+	end
+end
+"Rust from_utf8 error: (valid_up_to, error_len or nothing)."
+function u8e(b)
+	i, n = 1, length(b)
+	while i <= n
+		c = b[i]; c < 0x80 && (i += 1; continue)
+		w = 0xc2 <= c <= 0xdf ? 2 : 0xe0 <= c <= 0xef ? 3 : 0xf0 <= c <= 0xf4 ? 4 : 0
+		w == 0 && return (i - 1, 1)
+		lo, hi = c == 0xe0 ? (0xa0, 0xbf) : c == 0xed ? (0x80, 0x9f) : c == 0xf0 ? (0x90, 0xbf) : c == 0xf4 ? (0x80, 0x8f) : (0x80, 0xbf)
+		for k in 1:w-1
+			i + k > n && return (i - 1, nothing)
+			x = b[i+k]; (k == 1 ? lo <= x <= hi : 0x80 <= x <= 0xbf) || return (i - 1, k)
+		end
+		i += w
+	end
+end
+function untext(v, r)
+	b = unhex(v, r); s = String(copy(b)); isvalid(s) && return s
+	u, l = u8e(b)
+	err("invalid $r: " * (l === nothing ? "incomplete utf-8 byte sequence from index $u" : "invalid utf-8 sequence of $l bytes from index $u"))
+end
+"Rust split_once(c).unwrap_or((s, \"\"))"
+sp1(s, c) = (x = split(s, c; limit=2); (x[1], get(x, 2, "")))
+bv(v, r) = v == "0" ? false : v == "1" ? true : err("invalid $r")
+J(v, d=' ') = join((x isa AbstractFloat ? fmtd(x) : string(x) for x in v), d)
+
+# ---- model text ----
+act(v) = v <= 15 ? Activation(v) : err("invalid activation $v")
+rt(r) = r.kind == :layer ? "layer,$(r.a)" : r.kind == :conv ? "conv,$(r.a),$(r.b)" : "activation,$(Int(r.act))"
+function rp(v)
+	f = split(v, ','); g(k) = get(f, k, nothing)
+	f[1] == "layer" ? Residual(:layer, va(g(2), Int, "residual layer width"), 0, ALinear) :
+	f[1] == "conv" ? Residual(:conv, va(g(2), Int, "residual filters"), va(g(3), Int, "residual kernel"), ALinear) :
+	f[1] == "activation" ? Residual(:activation, 0, 0, act(va(g(2), UInt8, "residual activation"))) : err("invalid residual $(fmts(v))")
+end
+const OT = ((:layer, "layer", "layer width"), (:pool, "pool", "pool size"), (:attention, "attn", "attention heads"), (:rnn, "rnn", "RNN width"),
+	(:gru, "gru", "GRU width"), (:lstm, "lstm", "LSTM width"), (:perceptron, "perc", "perceptron width"))
+const OK, ON = Dict(v => (k, d) for (k, v, d) in OT), Dict(k => v for (k, v) in OT)
+ot(o) = (k = o.kind; k == :conv ? "conv,$(o.a),$(o.b)" : k == :estimator ? "estimator,$(o.est.name),$(o.est.param)" :
+	k == :residual ? "residual," * join(rt.(o.parts), ';') : k == :moe ? "moe,$(o.a)," * join(rt.(o.parts), ';') : "$(ON[k]),$(o.a)")
+const EST = Dict("kmeans" => (fit_kmeans, cluster_estimator), "knn" => (fit_knn, neighbor_estimator), "svm" => (fit_svm, valid_estimator),
+	"forest" => (fit_forest, positive_estimator), "bayes" => (fit_bayes, valid_estimator), "cbst" => (fit_catboost, valid_estimator),
+	"xgbst" => (fit_xgboost, valid_estimator), "lgbm" => (fit_lightgbm, valid_estimator))
+est(n, p) = haskey(EST, n) ? Estimator(EST[n]..., p, String(n)) : err("invalid estimator $(fmts(n))")
+function opn(v)
+	n, r = sp1(v, ','); f = split(r, ','); g(k) = get(f, k, nothing)
+	haskey(OK, n) && return Operation(OK[n][1], va(r, Int, OK[n][2]))
+	n == "conv" ? Operation(:conv, va(g(1), Int, "convolution filters"), va(g(2), Int, "convolution kernel")) :
+	n == "estimator" ? (p = va(g(2), Int, "estimator parameter"); Operation(:estimator, 0, 0, est(f[1], p), Residual[])) :
+	n == "residual" ? Operation(:residual, 0, 0, nothing, isempty(r) ? Residual[] : rp.(split(r, ';'))) :
+	n == "moe" ? (t = sp1(r, ','); Operation(:moe, va(t[1], Int, "MoE top-k"), 0, nothing, Residual[rp(s) for s in split(t[2], ';') if !isempty(s)])) :
+	err("invalid model operation $(fmts(n))")
+end
+bt(b) = "$(ot(b.operation))|$(Int(b.activation))|$(b.normalization === nothing ? 0 : Int(b.normalization) + 1)|$(b.quantization)|$(Int(b.profile))"
+function blk(v)
+	f = split(v, '|'); require(length(f) == 5, "semantic model block has the wrong width")
+	z = va(f[3], UInt8, "block normalization")
+	z > 2 && err("invalid block normalization")
+	Block(opn(f[1]), act(va(f[2], UInt8, "block activation")), z == 0 ? nothing : BlockNormalization(z - 1),
+		va(f[4], UInt16, "block quantization"), bv(f[5], "block quantization profile"))
+end
+mt(m) = bt.(m._blocks)
+same_model(a, b) = a._loss.c == b._loss.c && a._quantization == b._quantization && mt(a) == mt(b)
+
+# ---- semantic graphs ----
+raw_weight(v) = StoredWeight(StorageFormat(0), length(v), collect(reinterpret(UInt8, v)), Float64[], copy(v))
+function semantic_graph(s::StoredGraph)
+	g = s.graph; ts = StoredWeight[]; ps = PredictorProgram[]
+	for (i, n) in enumerate(g.nodes)
+		n.parameters == 0 && continue
+		n.offset + n.parameters <= length(g.parameters) || err("model parameter span is invalid")
+		e = get(g.stored, i, nothing); e === nothing && (e = raw_weight(g.parameters[n.offset+1:n.offset+n.parameters]))
+		require(e.count == n.parameters && length(e.arithmetic) == n.parameters, "model tensor $(i - 1) has the wrong shape")
+		push!(ts, e)
+	end
+	for n in g.nodes
+		n.op == PPredictor || continue
+		o, c = n.program_offset, n.program_offset + 2n.program_count
+		c <= length(g.programs) || err("fitted estimator program span is invalid")
+		push!(ps, PredictorProgram(g.programs[o+1:c], rs(Int, max(n.argument[1], 0.0)), rs(Int, max(n.argument[2], 0.0)), zeros(n.parameters)))
+	end
+	SemanticGraph(s.model, s.precision, g.input, g.output, copy(s.inputs), copy(s.outputs), ts, ps, copy(g.frozen), deepcopy(g.state),
+		copy(s.norm_mean), copy(s.norm_scale), s.target_min, s.target_span, copy(s.bn_stats), s.artifact)
+end
+function prec(v)
+	f = split(v); require(length(f) == 5, "arithmetic format has the wrong width")
+	x = ntuple(k -> pu(f[k+1], UInt8, ("arithmetic bits", "arithmetic exponent", "arithmetic mantissa", "storage mantissa")[k]), 4)
+	c = saved(f[1], x); c === nothing ? err("saved arithmetic format $(f[1]) $(join(x, ' ')) is unavailable") : c
+end
+mutable struct SB
+	m::Union{Nothing,Tuple{UInt8,UInt16}}; bl::Vector{Block}; i::Vector{String}; o::Vector{String}; is::Union{Nothing,Shape}; os::Union{Nothing,Shape}
+	p::Union{Nothing,Compute}; t::Vector{StoredWeight}; pr::Vector{PredictorProgram}; fz::Vector{UInt8}; st::TrainingState
+	nm::Vector{Float64}; ns::Vector{Float64}; tmin::Float64; tsp::Float64; bn::Vector{Float64}; a::String
+end
+SB() = SB(nothing, Block[], String[], String[], nothing, nothing, nothing, StoredWeight[], PredictorProgram[], UInt8[], TrainingState(), Float64[], Float64[], 0.0, 0.0, Float64[], "")
+function finish(b::SB)
+	b.is === nothing && err("semantic model has no input shape"); b.os === nothing && err("semantic model has no output shape")
+	b.m === nothing && err("semantic model is absent")
+	require(!isempty(b.bl), "semantic model has no blocks")
+	require(b.m[1] in (0, 1, 2, 3, 4, 6), "saved model loss $(b.m[1]) is unavailable")
+	m = Model(b.bl, LossFunction(b.m[1]), b.m[2])
+	require(length(b.i) == elements(b.is), "semantic model input schema has the wrong width")
+	require(length(b.o) == elements(b.os), "semantic model output schema has the wrong width")
+	require(length(b.nm) == length(b.ns) && (isempty(b.nm) || length(b.nm) == length(b.i)), "semantic model normalization stats have the wrong width")
+	require(!isempty(b.a), "native artifact identity is absent")
+	require(length(b.fz) == sum((t.count for t in b.t); init=0), "semantic model frozen weights are incomplete")
+	for (n, v) in (("moments", b.st.moments), ("variances", b.st.variances))
+		require(isempty(v) || length(v) == length(b.fz), "semantic model $n are incomplete")
+	end
+	require(length(b.pr) == count(k -> k.operation.kind == :estimator, b.bl), "semantic model fitted estimator programs are incomplete")
+	b.p === nothing && err("semantic model has no arithmetic format")
+	SemanticGraph(m, b.p, b.is, b.os, b.i, b.o, b.t, b.pr, b.fz, b.st, b.nm, b.ns, b.tmin, b.tsp, b.bn, b.a)
+end
+function stored_weight(f, n, cb, x)
+	b = unhex(x, "semantic tensor bytes")
+	c = cb == "-" ? Float64[] : [pu(v, Float64, "semantic codebook value") for v in split(cb, ',')]
+	a = f == 0 ? (require(length(b) == checked_mul(n, 8, "semantic tensor size"), "semantic raw tensor has the wrong size"); collect(reinterpret(Float64, b))) :
+		decompress(StorageFormat(f), b, c, n)
+	StoredWeight(StorageFormat(f), n, b, c, a)
+end
+# builder fields filled from a value list: kind => (field, element type, role); state fields go to b.st
+const VL = Dict("frozen" => (:fz, UInt8, "frozen weight"), "moments" => (:moments, Float64, "Adam moment"), "variances" => (:variances, Float64, "Adam variance"),
+	"best_loss" => (:best_loss, Float64, "best loss"), "trained_samples" => (:trained_samples, UInt64, "trained sample identity"),
+	"norm_mean" => (:nm, Float64, "normalization mean"), "norm_scale" => (:ns, Float64, "normalization scale"), "bn_stats" => (:bn, Float64, "batch normalization statistics"),
+	"epoch" => (:epoch, Int, "epoch"), "training_rows" => (:training_rows, Int, "training rows"), "target_min" => (:tmin, Float64, "target minimum"),
+	"target_span" => (:tsp, Float64, "target span"))
+ext(p) = splitext(basename(p))[2] == ".ogdl"
+function Recipe.load_semantic(p)
+	require(ext(p), "model path requires .ogdl")
+	d = isdir(p) ? err("cannot read $p: Is a directory (os error 21)") : try read(p, String) catch e; err("cannot read $p: $(oe(e))") end
+	isvalid(d) || err("cannot read $p: stream did not contain valid UTF-8")
+	sc, gs, b = nothing, SemanticGraph[], nothing
+	for l in eachsplit(d, '\n')
+		l = strip(l); (isempty(l) || l == H) && continue
+		if l == "schema"
+			require(sc === nothing && b === nothing, "semantic model has more than one schema"); sc = Tuple{String,String}[]; continue
+		elseif l == "graph"
+			require(sc !== nothing, "semantic model has no schema"); b === nothing || push!(gs, finish(b)); b = SB(); continue
+		end
+		k, v = sp1(l, ' ')
+		if b === nothing
+			sc === nothing && err("semantic schema value precedes schema"); push!(sc, (String(k), String(v))); continue
+		end
+		if haskey(VL, k)
+			f, T, r = VL[k]; o = hasfield(TrainingState, f) ? b.st : b
+			setfield!(o, f, fieldtype(typeof(o), f) <: Vector ? vs(v, T, r) : pu(v, T, r))
+		elseif k == "model"
+			f = split(v); require(length(f) == 2, "semantic model header has the wrong width")
+			require(b.m === nothing, "semantic graph has more than one model")
+			b.m = (va(f[1], UInt8, "semantic model loss"), va(f[2], UInt16, "semantic model quantization"))
+		elseif k == "block"
+			b.m === nothing && err("semantic block precedes model"); push!(b.bl, blk(v))
+		elseif k == "arithmetic" b.p = prec(v)
+		elseif k == "in" push!(b.i, untext(v, "model input"))
+		elseif k == "out" push!(b.o, untext(v, "model output"))
+		elseif k == "shape"
+			s = vs(v, Int, "model shape"); require(length(s) == 4, "semantic model shape has the wrong width")
+			b.is, b.os = Shape(s[1], s[2]), Shape(s[3], s[4])
+		elseif k == "tensor"
+			f = split(v); require(length(f) == 4, "semantic tensor has the wrong width")
+			push!(b.t, stored_weight(va(f[1], UInt16, "semantic tensor format"), va(f[2], Int, "semantic tensor count"), f[3], f[4]))
+		elseif k == "predictor"
+			f = vs(v, Float64, "fitted estimator program")
+			require(length(f) >= 3 && iseven(length(f) - 3), "fitted estimator program has the wrong width")
+			sl(x, r) = (j = rs(Int64, x); j >= 0 && x - trunc(x) == 0 ? j : err("invalid fitted estimator $r"))
+			push!(b.pr, (l = sl(f[1], "locals"); s = sl(f[2], "stack"); PredictorProgram(f[4:end], l, s, zeros(sl(f[3], "table width")))))
+		elseif k == "artifact" b.a = untext(v, "native artifact identity")
+		else err("invalid semantic model value: $l")
+		end
+	end
+	b === nothing || push!(gs, finish(b))
+	require(!isempty(gs), "model has no graphs")
+	sc === nothing && err("semantic model has no schema")
+	(sc, gs)
+end
+Recipe.save_semantic(p, sc, gs) = (c = load_config(); save_semantic_graphs(p, sc, [(refresh_storage(s.graph, c); semantic_graph(s)) for s in gs]))
+function Recipe.save_semantic_graphs(p, sc, gs)
+	require(ext(p), "save requires an .ogdl model"); require(!isempty(gs), "model bundle has no graphs")
+	d = IOBuffer(); print(d, H, "\n    schema\n")
+	F(k, v) = print(d, "        ", k, ' ', v, '\n')
+	for (k, v) in sc F(k, v) end
+	for s in gs
+		print(d, "    graph\n"); F("model", "$(s.model._loss.c) $(s.model._quantization)")
+		for b in s.model._blocks F("block", bt(b)) end
+		for n in s.inputs F("in", bytes2hex(codeunits(n))) end
+		for n in s.outputs F("out", bytes2hex(codeunits(n))) end
+		f, v = saved_fields(s.precision); F("arithmetic", "$f $(J(v))")
+		F("shape", "$(s.input.channels) $(s.input.length) $(s.output.channels) $(s.output.length)")
+		for t in s.tensors F("tensor", "$(t.format.code) $(t.count) $(isempty(t.codebook) ? "-" : J(t.codebook, ',')) $(bytes2hex(t.bytes))") end
+		for q in s.predictors F("predictor", "$(q.locals) $(q.stack) $(length(q.table)) $(J(q.code))") end
+		t = s.state
+		for (k, v) in (("frozen", J(s.frozen)), ("moments", J(t.moments)), ("variances", J(t.variances)), ("best_loss", J(t.best_loss)),
+			("epoch", t.epoch), ("training_rows", t.training_rows), ("trained_samples", J(t.trained_samples)), ("norm_mean", J(s.norm_mean)), ("norm_scale", J(s.norm_scale)))
+			F(k, v)
+		end
+		s.target_span != 0 && (F("target_min", fmtd(s.target_min)); F("target_span", fmtd(s.target_span)))
+		isempty(s.bn_stats) || F("bn_stats", J(s.bn_stats))
+		require(!isempty(s.artifact), "native artifact identity is absent"); F("artifact", bytes2hex(codeunits(s.artifact)))
+	end
+	# publish atomically through an exclusively created temporary sibling
+	n, Fs, h = 0, Base.Filesystem, nothing
+	t = ""
+	while h === nothing
+		t = "$(splitext(p)[1]).ogdl.$(getpid()).$n.tmp"
+		h = try Fs.open(t, Fs.JL_O_WRONLY | Fs.JL_O_CREAT | Fs.JL_O_EXCL, 0o666) catch e
+			e isa Base.IOError && e.code == Base.UV_EEXIST ? (n += 1; nothing) : err("cannot write $t: $(oe(e))")
+		end
+	end
+	try
+		try write(h, take!(d)); r = ccall(:fsync, Cint, (Cint,), h.handle); r == 0 || throw(SystemError("fsync", Libc.errno())); close(h)
+		catch e; close(h); err("cannot write $t: $(oe(e))") end
+		try Fs.rename(t, p) catch e; err("cannot publish $p: $(oe(e))") end
+	catch
+		rm(t; force=true); rethrow()
+	end
+	nothing
+end
+same_structure(a, b) = a.precision == b.precision && a.input == b.input && a.output == b.output && a.inputs == b.inputs && a.outputs == b.outputs &&
+	same_model(a.model, b.model) && length(a.tensors) == length(b.tensors) && all(x.format.code == y.format.code && x.count == y.count for (x, y) in zip(a.tensors, b.tensors)) &&
+	length(a.frozen) == length(b.frozen)
+"Rust `{:?}` of Compute."
+cdbg(c) = (L(l) = "FloatLayout { sign: $(l.sign), exp: $(l.exp), man: $(l.man) }";
+	c.kind == :int ? "Int(IntFormat { bits: $(c.i.bits) })" : "$(uppercasefirst(string(c.kind)))(FloatFormat { arithmetic: $(L(c.f.arithmetic)), storage: $(L(c.f.storage)) })")
+function Recipe.bundle_artifact_key(m, sc, pr, g, tg)
+	d = IOBuffer(); print(d, H); for (k, v) in sc print(d, k, ':', v, ';') end
+	print(d, tg, "precision:", cdbg(pr), ";loss:", m._loss.c, ";quant:", m._quantization, ";blocks:", join(mt(m), '/'), ';')
+	for n in g.nodes print(d, "node:", n.offset, ':', n.parameters, ':', reinterpret(UInt64, n.argument[9]), ':', elements(n.output), ';') end
+	h = 0xcbf29ce484222325; for c in take!(d) h = (h ⊻ c) * 0x100000001b3 end
+	"recipe-native-" * string(h; base=16, pad=16)
+end
+function Recipe.restore(p, sc, gs, ids)
+	ispath(p) || return save_semantic(p, sc, gs)
+	ss, st = load_semantic(p); cu = semantic_graph.(gs)
+	if ss == sc && length(st) == length(cu) && all(same_structure(a, b) for (a, b) in zip(st, cu))
+		for (c, s) in zip(gs, st)
+			sb, cb = s.state.training_rows, c.graph.state.training_rows
+			if sb != 0
+				require(!isempty(s.state.trained_samples), "resume rejected: saved model has no training membership identity")
+				require(cb <= length(ids), "current training membership is incomplete")
+				t = Set(s.state.trained_samples); o = count(in(t), @view ids[cb+1:end])
+				require(o == 0, "resume rejected: $o evaluation samples were previously trained, current boundary is $cb and saved boundary was $sb")
+			end
+			q(a, b) = length(a) == length(b) && all(map(===, a, b))
+			require(q(c.norm_mean, s.norm_mean) && q(c.norm_scale, s.norm_scale) && c.target_min === s.target_min && c.target_span === s.target_span,
+				"resume rejected: fitted preprocessing differs, current boundary is $cb and saved boundary was $sb")
+		end
+		for (c, s) in zip(gs, st)
+			g = c.graph; r = g.state.training_rows; k = 0
+			for (i, n) in enumerate(g.nodes)
+				n.parameters == 0 && continue
+				k += 1; k > length(s.tensors) && err("saved semantic tensor is absent")
+				e = s.tensors[k]; require(e.count == n.parameters, "saved semantic tensor has the wrong shape")
+				g.parameters[n.offset+1:n.offset+n.parameters] = e.arithmetic
+				i <= length(g.stored) && (g.stored[i] = e.format.code != 0 ? e : nothing)
+			end
+			require(k == length(s.tensors), "saved semantic tensors are incomplete")
+			g.state = s.state; g.frozen = s.frozen; g.state.training_rows = r
+		end
+		return
+	end
+	print(stderr, "mismatch: overwrite $p? Y/n "); flush(stderr)
+	a = try readline(stdin; keep=true) catch e; err("cannot read answer: $(oe(e))") end
+	require(!isempty(a) && strip(a) in ("", "y", "Y"), "model mismatch not overwritten")
+	save_semantic(p, sc, gs)
+end
+"run_infer(path, input, forward(::SemanticGraph, samples) → Vector{Float64})"
+function Recipe.run_infer(p, x, fw)
+	_, gs = load_semantic(p); f = gs[1]
+	require(length(x) == length(f.inputs), "model input expected $(length(f.inputs)) values, received $(length(x))")
+	v = Dict{String,Float64}(zip(f.inputs, x)); r = Float64[]
+	for s in gs
+		y = Float64[haskey(v, n) ? v[n] : err("input $(fmts(n)) is absent") for n in s.inputs]
+		if !isempty(s.norm_mean)
+			require(length(s.norm_mean) == length(y), "model normalization expected $(length(s.norm_mean)) values, received $(length(y))")
+			y = [(a - m) / c for (a, m, c) in zip(y, s.norm_mean, s.norm_scale)]
+		end
+		r = collect(Float64, fw(s, y))
+		s.target_span > 0 && (r = [s.target_min + s.target_span * logistic(z) for z in r])
+		require(length(r) == length(s.outputs), "model output expected $(length(s.outputs)) values, received $(length(r))")
+		for (n, z) in zip(s.outputs, r) v[n] = z end
+	end
+	r
+end
 end
 
 # ==== QUANT ====
@@ -669,6 +1594,230 @@ end
 # ==== GRAPH ====
 @sec GRAPH begin
 # recipe.rs 9409-10397, 10588-10642: graph storage, compile, lowering, stored_graph. Budget 28,000. Parity: graph dumps.
+# Uses QUANT valid spec unavailable encode selection tensor, GPU narrow, ML surrogate_model graph_inputs fit_surrogate
+# predict_rows (Predictor.program), BUNDLE bundle_artifact_key. Offsets stay 0-based as in Rust; slices add 1.
+"Operation::name."
+oname(o::Operation) = o.kind == :estimator ? o.est.name : o.kind == :attention ? "attn" : o.kind == :perceptron ? "perc" : string(o.kind)
+rg(n::Node) = n.offset+1:n.offset+n.parameters
+function Recipe.encode_graph_storage(g::Graph, c::Config)
+	require(length(g.stored) == length(g.nodes), "model graph storage spans are incomplete")
+	for (i, n) in enumerate(g.nodes)
+		(n.parameters == 0 || n.argument[9] == 0) && (g.stored[i] = nothing; continue)
+		f = StorageFormat(rs(UInt16, n.argument[9])); spec(f) === nothing && throw(unavailable(f))
+		r, v = rg(n), g.state.variances
+		g.stored[i] = encode(f, g.parameters[r], length(v) >= last(r) && any(>(0), v[r]) ? v[r] : ones(n.parameters), c)
+	end
+end
+function Recipe.compile(m::Model, d::Prepared, t, rows, gpu, c::Config, init::Bool)
+	B = m._blocks; nb = length(B); require(nb > 0, "model must contain a block")
+	for b in B; f = StorageFormat(b.quantization); f.code != 0 && !valid(f) && throw(unavailable(f)) end
+	g = Graph(B[1].operation.kind in (:conv, :pool) ? something(d.sequence, Shape(1, d.features)) : Shape(d.features, 1))
+	for (i, b) in enumerate(B)
+		g.block_index = i - 1; g.block_kind = oname(b.operation); lower_block(g, b, nb, d, t, rows, gpu, c)
+	end
+	q = m._quantization; pf = B[end].profile ? StorageFormat(B[end].quantization) : nothing
+	if g.output.channels != d.target_width || g.output.length != 1
+		lconv(g, d.target_width, g.output.length); q != 0 && (g.nodes[end].argument[9] = q)
+		pf = selection(StorageFormat(q)) === nothing ? nothing : StorageFormat(q)
+	end
+	if pf !== nothing
+		i = findlast(n -> n.parameters != 0 && n.block_index + 1 == nb, g.nodes)
+		i === nothing || (g.nodes[i].argument[9] = tensor(pf, 0x00, false, true))
+	end
+	if init
+		initialize_graph(g, c); o = output_bias_offset(g)
+		o === nothing || (g.parameters[o+1] = ssum(d.targets[1:rows]) / rows)
+	end
+	encode_graph_storage(g, c); g
+end
+function Recipe.materialize_saved_graph(s::SemanticGraph, x, gpu, c::Config)
+	o, ip = s.output, s.input; T = s.tensors
+	p = Prepared(collect(Float64, x), zeros(elements(o)), max(elements(o), 1), 1, 1, elements(ip), DataSchema(), ip.length > 1 ? ip : nothing,
+		false, copy(s.norm_mean), copy(s.norm_scale), UInt64[], copy(s.predictors))
+	g = compile(s.model, p, p.targets, 1, gpu, c, false)
+	require(g.input == ip, "saved semantic input shape does not match the compiled model")
+	require(g.output == o, "saved semantic output shape does not match the compiled model")
+	require(length(g.parameters) == sum(e -> e.count, T; init=0), "saved semantic weights do not match the compiled model")
+	k = 0
+	for (i, n) in enumerate(g.nodes)
+		n.parameters == 0 && continue
+		k < length(T) || err("saved semantic tensor is absent"); e = T[k+=1]
+		require(e.count == n.parameters, "saved semantic tensor has the wrong shape")
+		g.parameters[rg(n)] = e.arithmetic; i <= length(g.stored) && (g.stored[i] = e.format.code != 0 ? deepcopy(e) : nothing)
+	end
+	require(k == length(T), "saved semantic tensors are incomplete")
+	g.frozen = copy(s.frozen); g.state = deepcopy(s.state); g
+end
+function Recipe.append_graph(g::Graph, p::Graph)
+	s, nb, wb, pb = g.source, narrow(length(g.nodes), "model graph nodes"), length(g.parameters), length(g.programs)
+	for n in p.nodes
+		n.source = n.source < 0 ? s : n.source + nb; n.second >= 0 && (n.second += nb)
+		n.offset = checked_add(n.offset, wb, "model weight offset")
+		n.program_count != 0 && (n.program_offset = checked_add(n.program_offset, pb, "model program offset"))
+	end
+	for f in (:parameters, :frozen, :programs, :stored, :nodes); append!(getfield(g, f), getfield(p, f)) end
+	g.output = p.output; g.source = narrow(length(g.nodes), "model graph nodes") - 1
+end
+function Recipe.lower_block(g::Graph, b::Block, total, d, t, rows, gpu, c::Config)
+	sk, f1, o = g.source, length(g.nodes), b.operation; k = o.kind
+	k in (:layer, :perceptron) ? lproj(g, o.a) : k == :conv ? lconv(g, o.a, o.b) : k == :pool ? lpool(g, o.a) :
+	k == :attention ? lattn(g, o.a) : k == :rnn ? lscan(g, o.a, 1) : k == :gru ? lscan(g, o.a, 3) : k == :lstm ? lscan(g, o.a, 4) :
+	k == :residual ? lres(g, o.parts, sk, c) : k == :moe ? lmoe(g, o.a, o.parts, c) : (initialize_graph(g, c); lest(g, o.est, d, t, rows, gpu, c))
+	b.activation != ALinear && lact(g, b.activation, c)
+	b.normalization === nothing || pnode(g, PNormalize, g.output, 0, arguments(Int(b.normalization), number("normalization epsilon", MT["normalization-epsilon"])), -2)
+	if b.quantization != 0
+		i, e = g.block_index, total ÷ 8; more = i < e || i >= 7total ÷ 8 || (i - e) % 3 == 2; r = 0
+		for n in g.nodes[f1+1:end]
+			n.parameters == 0 && continue
+			n.argument[9] = b.profile ? tensor(StorageFormat(b.quantization), oname(o) == "attn" ? r % UInt8 : 0x00, more, false) : b.quantization; r += 1
+		end
+	end
+	narrow(checked_mul(rows, elements(g.output), "node batch"), "GPU node batch"); nothing
+end
+function pnode(g, o, out, np, a, sec)
+	s, off = g.source, length(g.parameters); append!(g.parameters, zeros(checked_add(off, np, "model parameters") - off))
+	append!(g.frozen, zeros(UInt8, length(g.parameters) - length(g.frozen)))
+	push!(g.nodes, Node(o, s, sec, g.output, out, off, np, a, 0, 0, g.block_index, g.block_kind)); push!(g.stored, nothing)
+	g.output = out; g.source = length(g.nodes) - 1
+end
+function pprog(g, sec, v, p)
+	po = length(g.programs); append!(g.programs, p.v); pnode(g, PElementwise, g.output, length(v), arguments(0, 0), sec)
+	n = g.nodes[end]; g.parameters[n.offset.+(1:length(v))] = v; n.program_offset = po; n.program_count = length(p.v) ÷ 3
+end
+function ppred(g, p::PredictorProgram)
+	po = length(g.programs); append!(g.programs, p.code); pnode(g, PPredictor, Shape(1, 1), length(p.table), arguments(p.locals, p.stack), -2)
+	n = g.nodes[end]; n.program_offset = po; n.program_count = length(p.code) ÷ 2; g.parameters[rg(n)] = p.table; g.frozen[rg(n)] .= 1
+end
+function lact(g, a, c)
+	if a == ARelu && !isempty(g.nodes)
+		n = g.nodes[end]
+		g.source == length(g.nodes) - 1 && n.op == PContraction && n.argument[2] == 0 && (n.argument[2] = 1.0; return)
+	end
+	a == ALinear && panic("internal error: entered unreachable code")
+	p, x, A = ScalarProgram(), -1.0, c.activation
+	K(v) = constant(p, v); B(o, l, r) = op(p, o, l, r); U(o, v) = unary(p, o, v); M(l, r) = B(SMultiply, l, r)
+	z, o = K(0.0), K(1.0); ps = B(SGreater, x, z)
+	if a == ACos; U(SCos, x)
+	elseif a == AExp || a == ATanh; U(a == AExp ? SExp : STanh, x)
+	elseif a in (ALog, ALn)
+		m = U(SLog, B(SAdd, o, U(SAbsolute, x))); s = choose(p, ps, m, B(SSubtract, z, m))
+		a == ALog && B(SDivide, s, K(2.302585092994046))
+	elseif a == AHuber
+		h = K(A[8]); b = U(SAbsolute, x); l = B(SGreater, b, h); q = M(x, x); f = K(0.5); s = M(f, q)
+		choose(p, l, M(h, B(SSubtract, b, M(f, h))), s)
+	elseif a == ATan; s = U(SSin, x); B(SDivide, s, U(SCos, x))
+	elseif a == ARelu; select(p, ps, x)
+	elseif a in (ALeak, AElu, ASelu, APrelu)
+		n = a == ALeak ? M(K(A[1]), x) : a == APrelu ? M(B(SParameter, 0.0, 0.0), x) :
+			(s = B(SSubtract, U(SExp, select(p, B(SSubtract, o, ps), x)), o); M(K(A[(a == ASelu) + 3]), s))
+		s = choose(p, ps, x, n); a == ASelu && M(K(A[5]), s)
+	elseif a in (ASigmoid, ASilu)
+		f = K(0.5); s = M(f, B(SAdd, U(STanh, M(f, x)), o)); a == ASilu && M(x, s)
+	else
+		u = M(M(x, x), x); u = M(K(A[7]), u); u = B(SAdd, x, u); u = M(K(A[6]), u); u = B(SAdd, o, U(STanh, u)); M(M(K(0.5), x), u)
+	end
+	pprog(g, -2, a == APrelu ? [A[2]] : Float64[], p)
+end
+lproj(g, ch) = (require(ch != 0, "layer width must be positive");
+	pnode(g, PContraction, Shape(ch, g.output.length), checked_add(checked_mul(g.output.channels, ch, "projection matrix"), ch, "projection bias"), zeros(9), -2))
+function lconv(g, f, k)
+	require(f != 0 && k != 0, "convolution dimensions must be positive"); require(k <= g.output.length, "convolution kernel exceeds sequence length")
+	np = checked_add(checked_mul(f, checked_mul(g.output.channels, k, "convolution window"), "conv matrix"), f, "conv bias")
+	pnode(g, PContraction, Shape(f, g.output.length - k + 1), np, arguments(k, 0), -2)
+end
+Recipe.output_bias_offset(g::Graph) = (i = findlast(n -> n.op == PContraction, g.nodes); i === nothing ? nothing : (n = g.nodes[i]; n.offset + n.parameters - n.output.channels))
+lpool(g, s) = (require(s != 0, "pool window must be positive"); pnode(g, PPool, Shape(g.output.channels, cld(g.output.length, s)), 0, arguments(s, 0), -2))
+function lattn(g, h)
+	ip = g.output; require(h != 0 && ip.channels % h == 0, "attention head partition is invalid")
+	lproj(g, checked_mul(ip.channels, 3, "attention QKV projection width")); w = ip.channels ÷ h
+	pnode(g, PAttention, ip, 0, Float64[h, h, w, 0, 0, sqrt(w), 0, 0, 0], -2); lproj(g, ip.channels)
+end
+rst(g, s, sh) = (g.source = s; g.output = sh)
+gp(g, a, b, sh, f, v=Float64[]) = (p = ScalarProgram(); f(p); rst(g, a, sh); pprog(g, b, v, p); g.source)
+bin(g, a, b, sh, o) = gp(g, a, b, sh, p -> op(p, o, -1.0, -2.0))
+gact(g, s, sh, v, c) = (rst(g, s, sh); v != ALinear && lact(g, v, c); g.source)
+"Residual part: layer, conv, or activation (linear skipped unless `lin`, where Rust reaches unreachable!)."
+part(g, v::Residual, c, lin=false) = v.kind == :layer ? lproj(g, v.a) : v.kind == :conv ? lconv(g, v.a, v.b) : (lin || v.act != ALinear) && lact(g, v.act, c)
+function rmask(g, S, j, sh, k)
+	r = gp(g, S[j], -2, sh, p -> constant(p, 0.0))
+	for i in eachindex(S)
+		i == j && continue; h = bin(g, S[i], S[j], sh, SGreater)
+		i < j && (l = bin(g, S[j], S[i], sh, SGreater); u = bin(g, h, l, sh, SAdd); h = bin(g, h, gp(g, u, -2, sh, p -> op(p, SSubtract, constant(p, 1.0), -1.0)), sh, SAdd))
+		r = bin(g, r, h, sh, SAdd)
+	end
+	gp(g, r, -2, sh, p -> op(p, SGreater, constant(p, Float64(k)), -1.0))
+end
+function lmoe(g, k, E, c)
+	require(!isempty(E), "moe requires an expert"); require(k != 0 && k <= length(E), "moe top-k is invalid")
+	s, ip, br, out = g.source, g.output, Int32[], nothing
+	for v in E
+		rst(g, s, ip); part(g, v, c); out === nothing || require(g.output == out, "moe experts must have one output shape")
+		out = g.output; push!(br, g.source)
+	end
+	S = map(E) do _
+		rst(g, s, ip); lproj(g, out.channels); require(g.output == out, "moe router shape does not match its experts"); g.source
+	end
+	m = foldl((a, b) -> gp(g, a, b, out, p -> choose(p, op(p, SGreater, -1.0, -2.0), -1.0, -2.0)), S)
+	W = map(eachindex(S)) do j
+		x = gact(g, bin(g, S[j], m, out, SSubtract), out, AExp, c); bin(g, rmask(g, S, j, out, k), x, out, SMultiply)
+	end
+	dn = foldl((a, b) -> bin(g, a, b, out, SAdd), W); r = nothing
+	for (j, b) in enumerate(br)
+		u = bin(g, bin(g, W[j], dn, out, SDivide), b, out, SMultiply); r = r === nothing ? u : bin(g, r, u, out, SAdd)
+	end
+	rst(g, r, out)
+end
+function lscan(g, ch, n)
+	require(ch != 0, "recurrent width must be positive")
+	i, s = checked_mul(g.output.channels, ch, "scan input matrix"), checked_mul(ch, ch, "scan state matrix")
+	st = checked_add(checked_add(i, s, "scan gate"), ch, "scan bias")
+	pnode(g, PScan, Shape(ch, g.output.length), checked_mul(n, st, "scan parameters"), arguments(n, 0), -2)
+end
+function lres(g, P, sk, c)
+	sh = g.output; require(!isempty(P), "residual branch must contain an operation")
+	for v in P; part(g, v, c, true) end
+	require(g.output == sh, "residual shape mismatch"); pprog(g, sk, Float64[], (p = ScalarProgram(); op(p, SAdd, -1.0, -2.0); p))
+end
+function lest(g, e::Estimator, d, t, rows, gpu, c)
+	s, ip = g.source, g.output; n = elements(ip); np = count(x -> x.op == PPredictor, g.nodes)
+	P(x, y, r, tc) = Prepared(x, y, 1, r, r, n, DataSchema(), nothing, tc, Float64[], Float64[], UInt64[], PredictorProgram[])
+	if np < length(d.fitted)
+		pg = d.fitted[np+1]; b = P(zeros(n), [0.0], 1, false)
+		sg = compile(surrogate_model(c.surrogate_width), b, b.targets, 1, gpu, c, false); fill!(sg.frozen, 1)
+	else
+		e.validate(e.param, rows); x = graph_inputs(g, d.samples, d.targets, rows, gpu, c.precision)
+		q = P(copy(x), t[1:rows], rows, d.target_categorical); y = predict_rows(e.fit(e.param, q, rows, c, true), x, n)
+		pg = e.fit(e.param, q, rows, c, false).program; sg = fit_surrogate(ip, x, y, c.surrogate_width, gpu, c)
+	end
+	rst(g, s, ip); ppred(g, pg); r = g.source; rst(g, s, ip)
+	gp(g, r, append_graph(g, sg), Shape(1, 1), p -> op(p, SStraightThrough, -1.0, -2.0)); nothing
+end
+function Recipe.initialize_graph(g::Graph, c::Config)
+	s, P = c.random_seed % UInt64, g.parameters
+	for n in g.nodes
+		n.op == PElementwise && continue
+		f = c.initial / sqrt(Float64(max(n.parameters ÷ max(n.output.channels, 1), 1)))
+		for i in rg(n)
+			g.frozen[i] == 0 || continue
+			s = s * 0x5851f42d4c957f2d + 0x14057b7ef767814f; P[i] = (Float64(s >> 11) / 9007199254740992.0 * 2 - 1) * f
+		end
+		o, e, ch = n.offset, n.offset + n.parameters, n.output.channels
+		n.op == PContraction && (P[e-ch+1:e] .= 0)
+		if n.op == PScan
+			im, sm = n.input.channels * ch, ch * ch; sd, G = im + sm + ch, rs(Int, n.argument[1])
+			for k in 0:G-1; P[o+k*sd+im+sm+1:o+(k+1)sd] .= 0 end
+			G == 4 && (P[o+sd+im+sm+1:o+2sd] .= 1)
+		end
+	end
+end
+function Recipe.stored_graph(g::Graph, m::Model, d::Data, sc, pr::Compute, tg)
+	a, p = d._autoregressive, d._prepared; ok = p isa Prepared
+	ins = a ? ["char$(i-1).u$(uppercase(string(UInt32(h); base=16, pad=4))).$j" for (i, h) in enumerate(CHAR_IDS) for j in 0:g.input.length-1] :
+		["input$i" for i in 0:elements(g.input)-1]
+	StoredGraph(deepcopy(g), deepcopy(m), pr, ins, a ? ["char-id"] : isempty(d._target) ? ["target"] : copy(d._target),
+		ok ? copy(p.norm_mean) : Float64[], ok ? copy(p.norm_scale) : Float64[], sc === nothing ? 0.0 : sc.minimum, sc === nothing ? 0.0 : sc.span,
+		Float64[], bundle_artifact_key(m, ok ? copy(p.schema) : DataSchema(), pr, g, tg))
+end
 end
 
 # ==== GPU ====
