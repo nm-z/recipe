@@ -3649,20 +3649,11 @@ function lt(d, srcs)
 	end
 	ts, ps
 end
-"Rust str::from_utf8 error text, or nothing."
 function u8e(b)
-	i, n = 1, length(b)
-	while i <= n
-		c = b[i]; c < 0x80 && (i += 1; continue)
-		w = 0xc2 <= c <= 0xdf ? 2 : 0xe0 <= c <= 0xef ? 3 : 0xf0 <= c <= 0xf4 ? 4 : 0
-		w == 0 && return "invalid utf-8 sequence of 1 bytes from index $(i-1)"
-		lo, hi = c == 0xe0 ? (0xa0, 0xbf) : c == 0xed ? (0x80, 0x9f) : c == 0xf0 ? (0x90, 0xbf) : c == 0xf4 ? (0x80, 0x8f) : (0x80, 0xbf)
-		for k in 1:w-1
-			i + k > n && return "incomplete utf-8 byte sequence from index $(i-1)"
-			(k == 1 ? lo : 0x80) <= b[i+k] <= (k == 1 ? hi : 0xbf) || return "invalid utf-8 sequence of $k bytes from index $(i-1)"
-		end
-		i += w
-	end
+	e = BUNDLE.u8e(b)
+	e === nothing && return nothing
+	u, n = e
+	n===nothing ? "incomplete utf-8 byte sequence from index $u" : "invalid utf-8 sequence of $n bytes from index $u"
 end
 stx(p, b) = (m = u8e(b); m === nothing || err("sample $p is not UTF-8: $m"); String(strip(c -> isspace(c) || c in "  ", String(copy(b)))))
 iv(p, b) = string.(rw(() -> (ex(p) == "png" ? png_pixels : jpeg_pixels)(b), "image $p")[4])
@@ -4045,7 +4036,796 @@ end
 
 # ==== DATAB ====
 @sec DATAB begin
-# recipe.rs 17125-18706: table decoders (SQLite, inflate, HDF5, zip, npy, JSON, XML, CSV), features, shuffle. Budget 58,000. Parity: tables.
+const D = Recipe.DATAA
+name_of(path) = something(D.stem(path),"data")
+function records(bytes, sep)
+	rows, row, field = Vector{String}[], String[], IOBuffer()
+	quoted = false
+	i, blank = 1, 0
+	function finish!()
+		s = String(take!(field))
+		require(isvalid(s), "feature is not UTF-8")
+		s
+	end
+	while i <= length(bytes)
+		c = bytes[i]
+		if c == 0x22
+			if quoted && get(bytes,i+1,0) == 0x22
+				write(field,c)
+				i += 1
+			else
+				quoted = !quoted
+			end
+		elseif c == sep && !quoted
+			push!(row,finish!())
+		elseif c == 0x0a && !quoted
+			push!(row,rstrip(finish!(),'\r'))
+			if any(!isempty,row)
+				push!(rows,row)
+			else
+				blank += 1
+			end
+			row = String[]
+		else
+			write(field,c)
+		end
+		i += 1
+	end
+	require(!quoted,"unterminated quoted feature")
+	if position(field)>0 || !isempty(row)
+		push!(rows,push!(row,finish!()))
+	end
+	rows, blank
+end
+function Recipe.parse_table(path, bytes)
+	width, rows, blank = 0, Vector{String}[], 0
+	for sep in (0x09,0x3b,0x2c)
+		x, b = records(bytes, sep)
+		n = isempty(x) ? 0 : length(first(x))
+		rect = all(r -> length(r)==n,x) ? n : 0
+		if rect >= width
+			width, rows, blank = rect, x, b
+		end
+	end
+	require(!isempty(rows),"dataset $path is empty")
+	h = first(rows)
+	if length(rows)==1 || all(x->D.pf(x)!==nothing,h)
+		h = [i==length(h) ? "target" : "col$i" for i in eachindex(h)]
+	else
+		popfirst!(rows)
+	end
+	bad = count(r->length(r)!=length(h),rows)
+	require(bad==0,"dataset $path has $bad rows differing from the expected $(length(h)) fields")
+	Table(name_of(path),h,rows), blank
+end
+values_at(t,j,n) = [r[j] for r in Iterators.take(t.rows,n) if j<=length(r) && !isempty(r[j])]
+Recipe.categories(t,j,n) = sort!(unique(values_at(t,j,n)))
+function Recipe.infer_feature(t,j,n)
+	v = values_at(t,j,n)
+	!isempty(v) && all(x->D.pf(x)!==nothing,v) && return FeatureType(:numeric,String[],0)
+	c = sort!(unique(v))
+	length(c) / max(1,length(v)) <= MT["categorical-ratio"] ?
+		FeatureType(:categorical,c,0) : FeatureType(:text,String[],maximum(ncodeunits,v;init=0))
+end
+function Recipe.encode_feature(v,f,o)
+	if isempty(v)
+		append!(o,Iterators.repeated(NaN,D.fw(f)))
+		return true
+	elseif f.kind == :numeric
+		x = D.pf(v)
+		x === nothing && return false
+		push!(o,x)
+		return isfinite(x)
+	elseif f.kind == :categorical
+		j = findfirst(==(v),f.cats)
+		append!(o,(Float64(k == j) for k in eachindex(f.cats)))
+		return j !== nothing
+	end
+	b = codeunits(v)
+	for k in 1:f.n
+		push!(o,k<=length(b) ? b[k] : 0)
+	end
+	length(b) <= f.n
+end
+function Recipe.shuffle_rows(x,y,id,features,sources,width)
+	seed = UInt64(MT["random-seed"])
+	rows = length(y)÷width
+	for (lo,hi) in ((1,sources),(sources+1,rows))
+		for i in hi:-1:lo+1
+			seed = seed * 0x5851f42d4c957f2d + 0x14057b7ef767814f
+			j = lo + Int(seed % UInt64(i-lo+1))
+			id[i], id[j] = id[j], id[i]
+			for (data,n) in ((x,features),(y,width)), k in 1:n
+				a, b = (i-1)*n+k, (j-1)*n+k
+				data[a], data[b] = data[b], data[a]
+			end
+		end
+	end
+	nothing
+end
+
+# Binary offsets follow the on-disk formats and start at zero.
+function span(b,p,n,why)
+	require(0<=p<=length(b) && 0<=n<=length(b)-p,why)
+	@view b[p+1:p+n]
+end
+function unsigned_at(b,p,n,why; be=false)
+	v = UInt64(0)
+	x = span(b,p,n,why)
+	for i in 1:n
+		v = (v << 8) | x[be ? i : n+1-i]
+	end
+	v
+end
+le(b,p,n,why) = Int(unsigned_at(b,p,n,why))
+mutable struct BitStream{A}
+	b::A
+	pos::Int
+end
+const TRUNC = "DEFLATE stream is truncated"
+function takebits(s,n)
+	require(s.pos+n <= 8*length(s.b), TRUNC)
+	v = 0
+	for i in 0:n-1
+		v |= Int((s.b[(s.pos>>3)+1] >> (s.pos&7)) & 1) << i
+		s.pos += 1
+	end
+	v
+end
+function huffman(lengths)
+	counts = zeros(Int,15)
+	symbols = Int[]
+	for w in lengths
+		0 <= w <= 15 || err("DEFLATE code length exceeds 15")
+		w==0 || (counts[w] += 1)
+	end
+	for w in 1:15, j in eachindex(lengths)
+		lengths[j]==w && push!(symbols,j-1)
+	end
+	counts, symbols
+end
+function symbol(h,s)
+	counts, symbols = h
+	code = base = offset = 0
+	for n in counts
+		code |= takebits(s,1)
+		code < base+n && return symbols[offset+code-base+1]
+		offset += n
+		base = (base+n)<<1
+		code <<= 1
+	end
+	err("DEFLATE code is invalid")
+end
+const FIXED = (huffman([fill(8,144);fill(9,112);fill(7,24);fill(8,8)]),huffman(fill(5,30)))
+const ORDER = (16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15)
+function dynamic_codes(s)
+	nl, nd, nc = takebits(s,5)+257, takebits(s,5)+1, takebits(s,4)+4
+	tab = zeros(Int,19)
+	for i in 1:nc
+		tab[ORDER[i]+1] = takebits(s,3)
+	end
+	codes = huffman(tab)
+	t = zeros(Int,nl+nd)
+	i = 1
+	while i<=length(t)
+		x = symbol(codes,s)
+		if x == 16
+			i > 1 || err("DEFLATE repeat has no previous length")
+			n = takebits(s,2)+3
+			i+n-1 <= length(t) || err("DEFLATE code lengths overflow")
+			fill!(@view(t[i:i+n-1]),t[i-1])
+			i += n
+		elseif x == 17
+			i += takebits(s,3)+3
+		elseif x == 18
+			i += takebits(s,7)+11
+		else
+			t[i] = x
+			i += 1
+		end
+	end
+	huffman(t[1:nl]),huffman(t[nl+1:end])
+end
+const LEN = (3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258)
+const DIST = (1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577)
+function Recipe.inflate(b)
+	s = BitStream(b,0)
+	o = UInt8[]
+	while true
+		final, kind = takebits(s,1), takebits(s,2)
+		if kind == 0
+			p = cld(s.pos,8)
+			n = le(b,p,2,TRUNC)
+			append!(o,span(b,p+4,n,TRUNC))
+			s.pos = (p+4+n)*8
+		elseif kind == 1 || kind == 2
+			lits, dists = kind==1 ? FIXED : dynamic_codes(s)
+			while true
+				c = symbol(lits,s)
+				if c < 256
+					push!(o,c)
+				elseif c==256
+					break
+				else
+					j = c-257
+					j < length(LEN) || err("DEFLATE length code is invalid")
+					n = LEN[j+1] + takebits(s,j==28 ? 0 : max(0,(j>>2)-1))
+					k = symbol(dists,s)
+					k < length(DIST) || err("DEFLATE distance code is invalid")
+					d = DIST[k+1] + takebits(s,max(0,(k>>1)-1))
+					d <= length(o) || err("DEFLATE distance exceeds output")
+					for _ in 1:n
+						push!(o,o[end-d+1])
+					end
+				end
+			end
+		else
+			err("DEFLATE block type is invalid")
+		end
+		final==1 && return o
+	end
+end
+function Recipe.zlib_inflate(b)
+	require(length(b)>6 && b[1]&15==8 && (Int(b[1])<<8 | b[2])%31==0 && b[2]&32==0, "zlib header is invalid")
+	o = inflate(@view b[3:end-4])
+	low, high = 1,0
+	for c in o
+		low = (low+c)%65521
+		high = (high+low)%65521
+	end
+	(high<<16 | low) == unsigned_at(b,length(b)-4,4,TRUNC;be=true) || err("zlib checksum mismatch")
+	o
+end
+
+function utftext(b,what)
+	msg = D.u8e(b)
+	msg===nothing || err("$what is not UTF-8: $msg")
+	String(collect(b))
+end
+const ZIP_TRUNC = "ZIP archive is truncated"
+function Recipe.zip_entries(b)
+	lastpos = length(b)-22
+	lastpos>=0 || err(ZIP_TRUNC)
+	j = lastpos
+	while j>=max(0,lastpos-65535) && le(b,j,4,ZIP_TRUNC)!=0x06054b50
+		j -= 1
+	end
+	j>=max(0,lastpos-65535) || err("ZIP end of central directory is absent")
+	L(p,n=2) = le(b,p,n,ZIP_TRUNC)
+	p = L(j+16,4)
+	entries = Tuple{String,Vector{UInt8}}[]
+	for _ in 1:L(j+10)
+		why = "ZIP central directory entry is invalid"
+		le(b,p,4,why)==0x02014b50 || err(why)
+		method, n, nl, extra, comment = L(p+10),L(p+24,4),L(p+28),L(p+30),L(p+32)
+		q = L(p+42,4)
+		name = utftext(span(b,p+46,nl,ZIP_TRUNC),"ZIP entry name")
+		why = "ZIP local header is invalid"
+		le(b,q,4,why)==0x04034b50 || err(why)
+		start = q+30+L(q+26)+L(q+28)
+		method==0 || err("ZIP entry $(fmts(name)) uses unsupported compression method $method")
+		x = span(b,start,n,"ZIP entry $(fmts(name)) is truncated")
+		endswith(name,'/') || push!(entries,(name,collect(x)))
+		p += 46+nl+extra+comment
+	end
+	isempty(entries) && err("ZIP archive has no entries")
+	entries
+end
+const Col = Tuple{String,Int,Vector{Float64}}
+function columns(name, values, n, width)
+	Col[(width==1 ? name : "$name.$i", n, values[i:width:end]) for i in 1:width]
+end
+function array_table(name,c)
+	isempty(c) && err("array source has no columns")
+	n = c[1][2]
+	for (h,m,_) in c
+		m == n || err("array column $(fmts(h)) expected $n rows, received $m")
+	end
+	Table(name,first.(c),[[fmtd(x[3][i]) for x in c] for i in 1:n])
+end
+signedword(x,n) = reinterpret(Int64,x << (64-8n)) >> (64-8n)
+function scalar(x,n,k)
+	if k=='f'
+		return n==4 ? Float64(reinterpret(Float32,x % UInt32)) : reinterpret(Float64,x)
+	end
+	k=='i' ? Float64(signedword(x,n)) : Float64(x)
+end
+function npy_columns(name,b)
+	require(length(b)>=6 && b[1:6]==UInt8[147,78,85,77,80,89],"NPY magic is absent")
+	v = get(b,7,0)
+	v in (1,2,3) || err("NPY header is invalid")
+	i = v==1 ? 10 : 12
+	n = le(b,8,i-8,"NPY header is invalid")
+	h = utftext(span(b,i,n,"NPY header is truncated"),"NPY header")
+	a = match(r"'descr'\s*:\s*'([^']*)'",h)
+	a===nothing && err("NPY descr is absent")
+	descr = a[1]
+	occursin(r"'fortran_order'\s*:\s*False",h) || err("NPY fortran order is unsupported")
+	a = match(r"'shape'\s*:\s*\(([^)]*)\)",h)
+	a===nothing && err("NPY shape is absent")
+	shape = Int[]
+	for s in strip.(split(a[1],','))
+		isempty(s) && continue
+		k = D.pu(s)
+		k===nothing && err("invalid NPY dimension: invalid digit found in string")
+		k <= typemax(Int) || err("invalid NPY dimension: number too large to fit in target type")
+		push!(shape,k)
+	end
+	rows = get(shape,1,1)
+	width = max(1,foldl((x,y)->checked_mul(x,y,"NPY elements"),Iterators.drop(shape,1);init=1))
+	why = "NPY dtype $(fmts(descr)) is unsupported"
+	k = last(descr,2)
+	k in ("f4","f8","i1","i2","i4","i8","u1","u2","u4","u8") || err(why)
+	e = last(k)-'0'
+	(first(descr) in ('<','|') || e==1) || err(why)
+	nv = checked_mul(rows,width,"NPY elements")
+	data = span(b,i+n,checked_mul(nv,e,"NPY elements"),"NPY data is truncated")
+	decoded = [scalar(unsigned_at(data,p*e,e,why), e,first(k)) for p in 0:nv-1]
+	columns(name,decoded,rows,width)
+end
+
+# JSON and XML share an ordered list of fields. A repeated key keeps its final value.
+const Fields = Vector{Pair{String,Any}}
+function records_table(name,records)
+	headers, indices = String[], Dict{String,Int}()
+	for r in records
+		r isa Fields || err("JSON record is not an object")
+		for (key,_) in r
+			haskey(indices,key) && continue
+			push!(headers,key)
+			indices[key] = length(headers)
+		end
+	end
+	isempty(headers) && err("JSON records have no fields")
+	rows = Vector{String}[]
+	for fields in records
+		row = fill("",length(headers))
+		for (key,v) in fields
+			v isa AbstractString || err("JSON record field $(fmts(key)) is not a scalar")
+			row[indices[key]] = v
+		end
+		push!(rows,row)
+	end
+	Table(name, headers, rows)
+end
+cut(s,p,why) = startswith(s,p) ? chopprefix(s,p) : err(why)
+const ESCAPES = Dict('"'=>'"', '\\'=>'\\', '/'=>'/', 'b'=>'\b', 'f'=>'\f', 'n'=>'\n', 'r'=>'\r', 't'=>'\t')
+function unicode_unit(s,i)
+	v = 0
+	for _ in 1:4
+		i <= ncodeunits(s) || err("JSON unicode escape is truncated")
+		c = s[i]
+		isxdigit(c) || err("invalid JSON unicode escape: invalid digit found in string")
+		v = 16v + (isdigit(c) ? c-'0' : lowercase(c)-'a'+10)
+		i = nextind(s,i)
+	end
+	v, i
+end
+function json_string(s)
+	startswith(s,'"') || err("JSON expects a string")
+	i = 2
+	o = IOBuffer()
+	while i<=ncodeunits(s)
+		c = s[i]
+		i = nextind(s,i)
+		c=='"' && return String(take!(o)),SubString(s,i)
+		if c=='\\'
+			i<=ncodeunits(s) || err("invalid JSON escape")
+			c = s[i]
+			i = nextind(s,i)
+			if c=='u'
+				v,i = unicode_unit(s,i)
+				if 0xd800<=v<=0xdbff
+					msg = "JSON high surrogate expects a paired low surrogate"
+					startswith(SubString(s,i),"\\u") || err(msg)
+					low,i = unicode_unit(s,i+2)
+					0xdc00<=low<=0xdfff || err(msg)
+					v = 65536+((v-55296)<<10)+low-56320
+				elseif 0xdc00<=v<=0xdfff
+					err("JSON low surrogate 0x$(string(v,base=16)) has no preceding high surrogate")
+				end
+				c = Char(v)
+			else
+				c = get(ESCAPES,c,nothing)
+				c===nothing && err("invalid JSON escape")
+			end
+		end
+		print(o,c)
+	end
+	err("JSON string is unterminated")
+end
+function json_value(s)
+	s = lstrip(s)
+	isempty(s) && err("invalid JSON value")
+	c = first(s)
+	c=='"' && return json_string(s)
+	for lit in ("null","true","false")
+		if c == first(lit)
+			return lit=="null" ? "" : lit, cut(s,lit,"invalid JSON literal")
+		end
+	end
+	if c in ('[','{')
+		object = c=='{'
+		lastchar = object ? '}' : ']'
+		items = object ? Fields() : Any[]
+		t = lstrip(SubString(s,2))
+		while !startswith(t,lastchar)
+			if !isempty(items)
+				t = lstrip(cut(t,",",object ? "JSON object expects a comma" : "JSON array expects a comma"))
+			end
+			if object
+				key,t = json_string(t)
+				t = cut(lstrip(t),":","JSON object expects a colon")
+			end
+			value,t = json_value(t)
+			push!(items,object ? (key=>value) : value)
+			t = lstrip(t)
+		end
+		return items, SubString(t,2)
+	end
+	if c=='-' || '0'<=c<='9'
+		number = match(r"^[-+0-9.eE]+",s).match
+		D.pf(number)===nothing && err("invalid JSON number $(fmts(number)): invalid float literal")
+		return String(number), SubString(s,ncodeunits(number)+1)
+	end
+	err("invalid JSON value")
+end
+function json_records(s,lines)
+	if !lines
+		startswith(lstrip(s),'[') || err("JSON records expect a top-level array")
+		rows,t = json_value(s)
+		isempty(strip(t)) || err("JSON records have trailing content")
+		return rows
+	end
+	rows = Any[]
+	for line in eachsplit(s,'\n')
+		isempty(strip(line)) && continue
+		row,t = json_value(line)
+		isempty(strip(t)) || err("JSONL record has trailing content $(fmts(strip(t)))")
+		push!(rows,row)
+	end
+	rows
+end
+
+const ENTITIES = Dict("amp"=>"&","lt"=>"<","gt"=>">","quot"=>"\"","apos"=>"'")
+function entity(s)
+	endswith(s,';') || err("XML entity is unterminated")
+	k = chop(s,head=1,tail=1)
+	haskey(ENTITIES,k) && return ENTITIES[k]
+	startswith(k,'#') || err("XML entity $(fmts(k)) is unsupported")
+	hex = startswith(k,"#x")
+	v = tryparse(UInt32,SubString(k,hex ? 3 : 2);base=hex ? 16 : 10)
+	v===nothing && err("invalid XML entity: invalid digit found in string")
+	isvalid(Char,v) || err("XML entity is out of range")
+	string(Char(v))
+end
+function tag(s)
+	t = cut(s,"<","XML expects an element")
+	i = findfirst('>',t)
+	i===nothing && err("XML tag is unterminated")
+	v = split(SubString(t,1,prevind(t,i)))
+	key = rstrip(get(v,1,""),'/')
+	isempty(key) && err("XML tag has no name")
+	String(key), SubString(t,i+1)
+end
+function xml_records(s)
+	t = lstrip(s)
+	if startswith(t,"<?")
+		i = findfirst("?>",t)
+		i===nothing && err("XML declaration is unterminated")
+		t = lstrip(SubString(t,last(i)+1))
+	end
+	root,t = tag(t)
+	endroot = "</$root>"
+	rows = Fields[]
+	while true
+		t = lstrip(t)
+		if startswith(t,endroot)
+			isempty(strip(chopprefix(t,endroot))) || err("XML document has trailing content")
+			return rows
+		end
+		name,t = tag(t)
+		row = Fields()
+		while true
+			t = lstrip(t)
+			if startswith(t,"</$name>")
+				t = chopprefix(t,"</$name>")
+				break
+			end
+			key,t = tag(t)
+			i = findfirst("</$key>",t)
+			i===nothing && err("XML field $(fmts(key)) is unterminated")
+			v = SubString(t,1,prevind(t,first(i)))
+			occursin('<',v) && err("XML field $(fmts(key)) nests elements")
+			push!(row,key=>replace(v,r"&[^;]*(;|\z)"=>entity))
+			t = SubString(t,last(i)+1)
+		end
+		push!(rows,row)
+	end
+end
+
+function varint(b,p)
+	v = 0
+	for i in 1:9
+		p < length(b) || err("SQLite varint is truncated")
+		p += 1
+		c = Int(b[p])
+		i==9 && return (v<<8)|c,p
+		v = (v<<7)|(c&127)
+		c < 128 && return v,p
+	end
+end
+function sqlite_record(x)
+	body, p = varint(x,0)
+	limit = body
+	require(p<=limit<=length(x),"SQLite record is truncated")
+	row = String[]
+	while p<limit
+		t,p = varint(x,p)
+		if t==0
+			push!(row,"")
+		elseif 1<=t<=7
+			w = (1,2,3,4,6,8,8)[t]
+			v = unsigned_at(x,body,w,"SQLite value is truncated";be=true)
+			push!(row,t==7 ? fmtd(reinterpret(Float64,v)) : string(signedword(v,w)))
+			body += w
+		elseif t==8 || t==9
+			push!(row,string(t-8))
+		elseif t>=13 && isodd(t)
+			n = (t-13)÷2
+			push!(row,utftext(span(x,body,n,"SQLite text is truncated"),"SQLite text"))
+			body += n
+		else
+			err("SQLite serial type $t is unsupported")
+		end
+	end
+	row
+end
+function sqlite_rows(b,size,root)
+	rows = Vector{String}[]
+	pages, seen = [root],Set{Int}()
+	while !isempty(pages)
+		page = pop!(pages)
+		msg = "SQLite page $page is truncated"
+		page>0 || err(msg)
+		page in seen && err("SQLite page $page repeats")
+		push!(seen,page)
+		x = span(b,checked_mul(page-1,size,"SQLite page offset"),size,msg)
+		num(p,n) = Int(unsigned_at(x,p,n,msg;be=true))
+		h = page==1 ? 100 : 0
+		kind, cells = num(h,1),num(h+3,2)
+		if kind==5
+			# Reverse push order visits the rightmost child last.
+			push!(pages,num(h+8,4))
+			for j in cells-1:-1:0
+				p = num(h+12+2j,2)
+				push!(pages,Int(unsigned_at(x,p,4,"SQLite interior cell is truncated";be=true)))
+			end
+		elseif kind==13
+			for j in 0:cells-1
+				n,p = varint(x,num(h+8+2j,2))
+				_,p = varint(x,p)
+				0<=n<=size-35 || err("SQLite page $page overflows; overflow pages are unsupported")
+				push!(rows,sqlite_record(span(x,p,n,"SQLite record is truncated")))
+			end
+		else
+			err("SQLite page type $kind is unsupported")
+		end
+	end
+	rows
+end
+function sqlite_tables(b)
+	length(b)>=18 && b[1:16]==codeunits("SQLite format 3\0") || err("SQLite header is absent")
+	page = Int(b[17])<<8 | Int(b[18])
+	page==1 && (page=65536)
+	tables = Table[]
+	for row in sqlite_rows(b,page,1)
+		length(row)==5 || err("SQLite schema row has the wrong width")
+		kind,name,_,root,sql = row
+		(kind!="table" || startswith(name,"sqlite_")) && continue
+		ix = tryparse(Int,root)
+		ix===nothing && err("invalid SQLite root page: invalid digit found in string")
+		parts = split(sql,'(';limit=2)
+		length(parts)==2 || err("SQLite table $(fmts(name)) has no column list")
+		s = first(rsplit(parts[2],')';limit=2))
+		h = [String(strip(get(split(f),1,""),['"','\'',Char(96),'[',']'])) for f in split(s,',')]
+		any(isempty,h) && err("SQLite table $(fmts(name)) has an unreadable column list")
+		data = sqlite_rows(b,page,ix)
+		for r in data
+			length(r)<=length(h) || err("SQLite table $(fmts(name)) row exceeds $(length(h)) columns")
+			append!(r,Iterators.repeated("",length(h)-length(r)))
+		end
+		push!(tables,Table(name,h,data))
+	end
+	isempty(tables) && err("SQLite database has no tables")
+	tables
+end
+
+# HDF5 version 0 superblocks, 64-bit offsets, version 1 object headers.
+const HTRUNC = "HDF5 file is truncated"
+function hnum(b,p,n=8)
+	v = unsigned_at(b,p,n,HTRUNC)
+	v<=typemax(Int) || err(HTRUNC)
+	Int(v)
+end
+function magic(b,p,s,msg)
+	span(b,p,ncodeunits(s),msg)==codeunits(s) || err(msg)
+end
+function hmessages(b,h)
+	hnum(b,h,1)==1 || err("HDF5 object header version is unsupported")
+	left = hnum(b,h+2,2)
+	work = [(h+16,hnum(b,h+8,4))]
+	out = NTuple{3,Int}[]
+	while left>0 && !isempty(work)
+		p,n = pop!(work)
+		span(b,p,n,HTRUNC)
+		n<8 && continue
+		k, len = hnum(b,p,2), hnum(b,p+2,2)
+		body = p+8
+		left -= 1
+		len<=n-8 || err("HDF5 message is truncated")
+		push!(work,(body+len,n-8-len))
+		if k==0x10
+			len>=16 || err("HDF5 continuation is truncated")
+			push!(work,(hnum(b,body),hnum(b,body+8)))
+		else
+			push!(out,(k,body,len))
+		end
+	end
+	out
+end
+function htree(f,b,root,keylen,chunk)
+	nodes,seen = [root],Set{Int}()
+	msg = chunk ? "HDF5 chunk b-tree is invalid" : "HDF5 group b-tree is invalid"
+	while !isempty(nodes)
+		node = pop!(nodes)
+		node in seen && err(msg)
+		push!(seen,node)
+		magic(b,node,"TREE",msg)
+		chunk && hnum(b,node+4,1)!=1 && err(msg)
+		level,n = hnum(b,node+5,1), hnum(b,node+6,2)
+		p = node+24
+		for _ in 1:n
+			child = hnum(b,p+keylen)
+			if level>0
+				push!(nodes,child)
+			else
+				f(p,child)
+			end
+			p += keylen+8
+		end
+	end
+end
+function datasets(b)
+	length(b)>=8 && b[1:8]==UInt8[137,72,68,70,13,10,26,10] || err("HDF5 signature is absent")
+	get(b,9,1)==0 || err("HDF5 superblock version is unsupported")
+	get(b,14,0)==8 && get(b,15,0)==8 || err("HDF5 offset or length size is unsupported")
+	root = hmessages(b,hnum(b,64))
+	i = findlast(x->x[1]==0x11,root)
+	i===nothing && err("HDF5 root group has no symbol table")
+	p = root[i][2]
+	tree, heap = hnum(b,p),hnum(b,p+8)
+	magic(b,heap,"HEAP","HDF5 local heap is invalid")
+	data = hnum(b,heap+24)
+	out = Tuple{String,Int}[]
+	htree(b,tree,8,false) do _,child
+		magic(b,child,"SNOD","HDF5 symbol table node is invalid")
+		for j in 0:hnum(b,child+6,2)-1
+			entry = child+8+40j
+			p = checked_add(data,hnum(b,entry),"HDF5 dataset name")
+			p<length(b) || err(HTRUNC)
+			z = findnext(iszero,b,p+1)
+			z===nothing && err(HTRUNC)
+			name = utftext(span(b,p,z-p-1,HTRUNC),"HDF5 dataset name")
+			push!(out,(name,hnum(b,entry+8)))
+		end
+	end
+	out
+end
+hcount(dims) = foldl((a,d)->checked_mul(a,d,"HDF5 dataset size"),dims;init=1)
+function hchunks(b,addr,dims,shape,e,compressed,key)
+	length(dims)==length(shape) || err("$key chunk rank differs from its shape")
+	raw = zeros(UInt8,checked_mul(hcount(dims),e,"HDF5 dataset bytes"))
+	n = hcount(shape)
+	bytes = checked_mul(n,e,"HDF5 dataset bytes")
+	htree(b,addr,16+8*length(dims),true) do p,child
+		size = hnum(b,p,4)
+		hnum(b,p+4,4)==0 || err("$key chunk filter mask is unsupported")
+		origin = [hnum(b,p+8i) for i in eachindex(dims)]
+		x = span(b,child,size,HTRUNC)
+		chunk = compressed ? zlib_inflate(x) : x
+		length(chunk)==bytes || err("$key chunk has the wrong size")
+		for j in 0:n-1
+			r,stride,index = j,1,0
+			for k in reverse(eachindex(dims))
+				r,coord = divrem(r,shape[k])
+				if coord >= dims[k]-origin[k]
+					index = -1
+					break
+				end
+				index += (origin[k]+coord)*stride
+				stride *= dims[k]
+			end
+			index<0 || copyto!(raw,index*e+1,chunk,j*e+1,e)
+		end
+	end
+	raw
+end
+function hdf5_columns(b)
+	out = Col[]
+	for (name,head) in datasets(b)
+		key = "HDF5 dataset $(fmts(name))"
+		dims,chunks = Int[],Int[]
+		addr, size, compressed, e, kind = nothing,0,false,0,'u'
+		for (k,p,len) in hmessages(b,head)
+			if k==1
+				dims = [hnum(b,p+8i) for i in 1:hnum(b,p+1,1)]
+			elseif k==3
+				t = hnum(b,p,1)
+				t>>4 <= 1 || err("HDF5 datatype version is unsupported")
+				cl = t&15
+				cl<=1 || err("HDF5 datatype class $cl of dataset $(fmts(name)) is unsupported")
+				flags = hnum(b,p+1,1)
+				iseven(flags) || err("$key is not little-endian")
+				kind = cl==1 ? 'f' : (flags&8) != 0 ? 'i' : 'u'
+				e = hnum(b,p+4,4)
+			elseif k==8
+				hnum(b,p,1)==3 || err("HDF5 data layout version is unsupported")
+				cl = hnum(b,p+1,1)
+				if cl==1
+					addr,size = hnum(b,p+2),hnum(b,p+10)
+				elseif cl==2
+					rank = hnum(b,p+2,1)
+					rank>0 || err(HTRUNC)
+					addr = hnum(b,p+3)
+					chunks = [hnum(b,p+11+4i,4) for i in 0:rank-2]
+				else
+					err("HDF5 data layout class $cl is unsupported")
+				end
+			elseif k==11
+				compressed = occursin("deflate",String(collect(span(b,p,len,HTRUNC))))
+				compressed || err("$key uses an unsupported filter")
+			end
+		end
+		!isempty(dims) && e>0 || err("$key has no shape or type")
+		e in (kind=='f' ? (4,8) : (1,2,4,8)) || err("$key element size $e is unsupported")
+		addr===nothing && err("$key has no data address")
+		n = hcount(dims)
+		if isempty(chunks)
+			size==checked_mul(n,e,"HDF5 dataset bytes") || err("$key has the wrong contiguous size")
+			raw = span(b,addr,size,HTRUNC)
+		else
+			raw = hchunks(b,addr,dims,chunks,e,compressed,key)
+		end
+		x = [scalar(unsigned_at(raw,i*e,e,HTRUNC),e,kind) for i in 0:n-1]
+		append!(out,columns(name,x,dims[1],n÷max(1,dims[1])))
+	end
+	isempty(out) && err("HDF5 file has no datasets")
+	out
+end
+
+function Recipe.decode_tables(path,b)
+	ex, name = D.ex(path), name_of(path)
+	label = "dataset $path"
+	if ex in ("json","jsonl","xml")
+		s = utftext(b,label)
+		return D.rw(label) do
+			rows = ex=="xml" ? xml_records(s) : json_records(s,ex=="jsonl")
+			[records_table(name,rows)]
+		end
+	elseif ex=="npz"
+		c = Col[]
+		for (entry,x) in D.rw(()->zip_entries(b),label)
+			append!(c,D.rw(()->npy_columns(chopsuffix(entry,".npy"),x),"$label entry $entry"))
+		end
+		return [D.rw(()->array_table(name,c),label)]
+	elseif ex in ("sqlite","sqlite3","db")
+		return D.rw(()->sqlite_tables(b),label)
+	elseif ex in ("h5","hdf5")
+		return [D.rw(()->array_table(name,hdf5_columns(b)),label)]
+	end
+	[first(parse_table(path,b))]
+end
 end
 
 end # module
