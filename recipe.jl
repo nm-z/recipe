@@ -1045,7 +1045,7 @@ end
 # ==== IRB ====
 @sec IRB begin
 # recipe.rs 4114-5234: pointers, quantized decoders, model load, emit, loss/seed, AdamW, loss IR, loops. Budget 36,000. Parity: IR text.
-# IR builders print to an IO; `i` is Rust's 0-based node index. Loop bodies come last: emit_fixed_loop(io, i, name, n, (io, p) -> …).
+# Loop builders also accept Julia do blocks. Node indices are zero-based.
 # Uses IRA backend_template pointer_type barrier ptr_gep prune_internal_definitions emit_fixed_primitives(m, b, matrix, reverse, training);
 # QUANT spec(::StorageFormat) → nothing | s (s.codec s.block), nf4_codebook, Recipe.QUANT.quant(codec) → q (q.name q.block
 # q.stride q.native), Recipe.QUANT.qtable(q.native) → nothing | (name, definition), Recipe.QUANT.decode(q.native, ops) → value;
@@ -1208,6 +1208,7 @@ function adamw(io, m, M, SP, S, P, ma, sa)
 	dsl(io, x, S, "m.correct sub $o %beta1.power;v.correct sub $o %beta2.power;m.hat div moment.new m.correct;v.hat div variance.new v.correct;root sqrt v.hat;denominator add root %epsilon;direction div m.hat denominator;decay mul %decay weight.value;total add direction decay;change mul %rate total;next.state sub weight.value change")
 	print(io, "%$x.next.weight = call $M @recipe.model.from.state($S %$x.next.state)\nstore $M %$x.next.weight, $P %$x.weight.ptr, align $ma\n", bl(x, "advance"), tl(x))
 end
+Recipe.emit_partitioned_loop(body::Function, io::IO, i, nm, s) = emit_partitioned_loop(io, i, nm, s, body)
 function Recipe.emit_partitioned_loop(io::IO, i, nm, s::PartitionedLoop, body)
 	x, t, P, z, G = "n$i.$nm.partition", s.value_type, s.pointer_type, s.zero, s.gradients
 	require(s.partitions != 0 && s.columns != 0, "native partitioned loop is empty")
@@ -1228,6 +1229,7 @@ function Recipe.emit_partitioned_loop(io::IO, i, nm, s::PartitionedLoop, body)
 	end
 	print(io, bl(x, "step"), tl(x; nx="advance", v="t"))
 end
+Recipe.emit_fixed_loop(body::Function, io::IO, i, nm, n) = emit_fixed_loop(io, i, nm, n, body)
 function Recipe.emit_fixed_loop(io::IO, i, nm, n, body)
 	x = "n$i.$nm"; i32c(n, "native $nm loop count exceeds i32")
 	print(io, bl(x, "entry"), lp(x, "i32", "%tid", "$x.entry", n; bd="body")); body(io, "%$x.p"); print(io, bl(x, "step"), tl(x))
@@ -3140,6 +3142,34 @@ end
 @sec GPU begin
 Recipe.structural(v) = (require(isfinite(v) && isinteger(v) && typemin(Int32) <= v <= typemax(Int32), "node structural argument is invalid"); Int32(v))
 Recipe.narrow(v, role) = (0 <= v <= typemax(Int32) || err("$role exceeds i32"); Int32(v))
+Recipe.graph_rows_buffer(s::Shape, rows, item) = checked_mul(checked_mul(rows, elements(s), "node elements"), item, "node bytes")
+function Recipe.node_context(n::Node, rows, item)
+	out = n.output
+	count = if n.op == PElementwise
+		parts = min(checked_mul(rows, elements(out), "program batch"), NATIVE_SCALAR_PARTITIONS)
+		checked_mul(parts, n.parameters, "scalar gradient partials")
+	elseif n.op == PPredictor
+		workspace = checked_add(Int(n.argument[1]), Int(n.argument[2]), "predictor workspace")
+		checked_mul(workspace, rows, "predictor batch")
+	elseif n.op == PAttention
+		r = checked_mul(rows, out.length, "attention statistics rows")
+		checked_mul(checked_mul(r, Int(n.argument[1]), "attention statistics heads"), 2, "attention statistics")
+	elseif n.op == PScan
+		batch = checked_mul(rows, elements(out), "scan batch")
+		states = checked_mul(2 * Int(n.argument[1]) + 1, batch, "scan states")
+		grad = checked_mul(rows, n.parameters, "scan gradients")
+		tmp = checked_mul(checked_mul(2, rows, "scan scratch"), out.channels, "scan scratch")
+		checked_add(states, checked_add(grad, tmp, "scan scratch"), "scan")
+	elseif n.op == PPool
+		return checked_mul(checked_mul(rows, elements(out), "pool context"), sizeof(UInt64), "pool context bytes")
+	elseif n.op == PNormalize
+		groups = max(out.channels, checked_mul(rows, out.length, "layer groups"))
+		checked_mul(4, groups, "normalization context")
+	else
+		1
+	end
+	checked_mul(max(1, count), item, "context bytes")
+end
 # recipe.rs 10643-13468: NativeTape, Buffer, Kernel, Cuda, Hsa, Gpu, NativeProgram, devices (no CPU device). Budget 72,000. Needs GPU.
 # Spike bindings (recipe-julia-spike, U0): dlopen/dlsym + ccall. Adapt to recipe.rs's Library/Cuda/Hsa structs.
 const CU_SYMBOLS = (:cuInit, :cuDriverGetVersion, :cuDeviceGetCount, :cuDeviceGet, :cuDeviceGetName, :cuDeviceGetAttribute,
