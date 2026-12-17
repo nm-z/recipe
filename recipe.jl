@@ -1888,12 +1888,35 @@ function cli(a)
 	splitext(s)[2] == ".jl" || return bad("recipe requires a Julia source")
 	o === nothing ? script(s, d) : o == "export" ? export_(s, d) : bad(USAGE)
 end
-"No artifact is precompiled (build.rs sets no RECIPE_HSA_CODE_OBJECTS/RECIPE_NV_PTX, and there is no CPU target)."
 function export_(s, d)
 	ispath(s) || return pan("cannot inspect $s: No such file or directory (os error 2)")
-	n = d === nothing ? "cpu" : split(d, ':')[end]
-	n == "cpu" || startswith(n, "amd") || startswith(n, "nv") || return bad("export device must be cpu, an amd device, or an nv device")
-	pan("Recipe artifacts for $(something(d, "this build")) were not compiled")
+	n = d === nothing ? "" : last(split(d, ':'))
+	d === nothing || n == "cpu" || startswith(n, "amd") || startswith(n, "nv") || return bad("export device must be cpu, an amd device, or an nv device")
+	art = Pair{String,String}[]
+	if d === nothing || startswith(n, "amd")
+		for (key, suf) in (("RECIPE_HSA_CODE_OBJECTS", "hsaco"), ("RECIPE_HSA_ASSEMBLIES", "amd.s"))
+			for pair in split(get(ENV, key, ""), ';'; keepempty=false)
+				occursin('=', pair) || continue
+				target, path = split(pair, '='; limit=2)
+				occursin(r"^[A-Za-z0-9_.+-]+$", target) || return bad("invalid export target")
+				push!(art, "$target.$suf" => path)
+			end
+		end
+	end
+	ptx = get(ENV, "RECIPE_NV_PTX", "")
+	(d === nothing || startswith(n, "nv")) && !isempty(ptx) && push!(art, "ptx" => ptx)
+	isempty(art) && return pan("Recipe artifacts for $(something(d, "this build")) were not compiled")
+	for (ext, compiled) in art
+		out = joinpath(dirname(s), "recipe.$ext")
+		try
+			isfile(compiled) || return pan("cannot export $out: missing $compiled")
+			samefile(compiled, out) || open(dst -> open(src -> write(dst, src), compiled), out, "w")
+		catch e
+			return pan("cannot export $out: $(sprint(showerror,e))")
+		end
+		println(stderr, "exported: ", out)
+	end
+	0
 end
 "Run a script in a fresh module that sees the Rust prelude (PRE) and Recipe; the script's exit() ends the process."
 function script(s, d)
