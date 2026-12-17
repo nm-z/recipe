@@ -422,6 +422,7 @@ function materialize_saved_graph end; function append_graph end; function lower_
 function stored_graph end; function output_bias_offset end; function initialize_graph end
 # GPU (NativeTape, Buffer, Cuda, Hsa, NativeProgram, devices)
 function native_tape end                  # NativeTape::new(graph, samples, targets, device, precision, loss)
+function with_tape end
 function forward end; function epoch end; function predictions end; function inject_bn_stats end; function extract_bn_stats end
 function observe end; function advance end; function weights end; function optimizer_state end; function capture end
 function tape_tile end; function tape_schedule end   # NativeTape::tile / ::schedule
@@ -2653,8 +2654,11 @@ R_train(::RecipeApi) = Train(1, 0.001, Metric[], 1.0, nothing, nothing, nothing,
 function R_infer(::RecipeApi, path, input)
 	p = pk(() -> resolve_path(path)); g = pk(selected_gpu)
 	pk(() -> run_infer(p, input, (s, x) -> begin
-		t = native_tape(materialize_saved_graph(s, x, g, load_config()), x, Float64[], g, s.precision, s.model._loss)
-		inject_bn_stats(t, s.bn_stats); forward(t); predictions(t)
+		with_tape(materialize_saved_graph(s, x, g, load_config()), x, Float64[], g, s.precision, s.model._loss) do t
+			inject_bn_stats(t, s.bn_stats)
+			forward(t)
+			predictions(t)
+		end
 	end))
 end
 D_target(d::Data, x) = with(d; _target=data_sources(x))
@@ -2730,49 +2734,55 @@ function trun(t::Train, m::Model, d::Data, ev::Bool)
 	require(elements(st.graph.output) == w, "model output width must be $w")
 	t._resume === nothing || restore(t._resume, S, [st], p.identities)
 	ts = st.graph.state.trained_samples; append!(ts, p.identities[1:tr]); unique!(sort!(ts))
-	ta = tg[1:tv]; tp = native_tape(st.graph, p.samples[1:tr*p.features], ta, g, c.precision, m._loss)
-	fin(t, () -> (isempty(st.bn_stats) || inject_bn_stats(tp, st.bn_stats); forward(tp)), st, S, tp, false)
-	print_devices(tp); st.bn_stats = extract_bn_stats(tp)
-	ip = predictions(tp); il = model_loss(ip, ta, m._loss, th)
-	tol = something(t._stop, 0.0); wr2 = any(x -> x.c == 2, t._log_metrics); es = 0.0
-	require(isfinite(tol) && 0.0 <= tol <= 1.0, "stop must be between zero and one")
-	for _ in 1:t._epochs
-		INTERRUPTED[] && (ok(() -> fin(t, () -> err("interrupted"), st, S, tp, false)); break)
-		advance(tp); ep = Int(tp.step); sh = tape_schedule(tp)
-		(lo, sv, pd), s, live = live_epoch(t, m, run, ep, t._epochs, c, sh, () -> begin
-			lo, sv = fin(t, () -> epoch(tp, t._learning_rate, tol, c), st, S, tp, false)
-			sv && (st.bn_stats = extract_bn_stats(tp))
-			fin(t, () -> nothing, st, S, tp, sv)
-			pd = wr2 ? predictions(tp) : Float64[]
-			fin(t, () -> nothing, st, S, tp, false); (lo, sv, pd)
-		end)
-		es += s; tprint(t, m, run, ep, t._epochs, lo, ta, pd, s, sv, live, sh)
-		INTERRUPTED[] && exit(INTERRUPTED_EXIT)
-	end
-	st.bn_stats = extract_bn_stats(tp); inject_bn_stats(tp, st.bn_stats)
-	fin(t, () -> forward(tp), st, S, tp, false)
-	rp = predictions(tp); fl = model_loss(rp, ta, m._loss, th); pd = [ts_dec(sc, x) for x in rp]; ed = Float64[]
-	gw = ev && d._autoregressive || tr < p.rows ? with_weights(st.graph, tp) : nothing
-	vt(x, y) = (v = native_tape(gw, x, y, g, c.precision, m._loss); inject_bn_stats(v, st.bn_stats); forward(v); predictions(v))
-	if ev && d._autoregressive
-		empty!(pd); ro = Float64[]; f = p.features; sm = any(x -> x.c == 8, t._log_metrics)
-		for i in 0:length(p.samples)÷f-1
-			r = vt(p.samples[i*f+1:i*f+f], Float64[])
-			require(length(r) == 1, "autoregressive forward must produce one char ID")
-			push!(ro, r[1]); push!(pd, ts_dec(sc, r[1]))
-			sm && (print(stderr, predicted_char(pd[end])); flush(stderr))
+	ta = tg[1:tv]
+	with_tape(st.graph, p.samples[1:tr*p.features], ta, g, c.precision, m._loss) do tp
+		fin(t, () -> (isempty(st.bn_stats) || inject_bn_stats(tp, st.bn_stats); forward(tp)), st, S, tp, false)
+		print_devices(tp); st.bn_stats = extract_bn_stats(tp)
+		ip = predictions(tp); il = model_loss(ip, ta, m._loss, th)
+		tol = something(t._stop, 0.0); wr2 = any(x -> x.c == 2, t._log_metrics); es = 0.0
+		require(isfinite(tol) && 0.0 <= tol <= 1.0, "stop must be between zero and one")
+		for _ in 1:t._epochs
+			INTERRUPTED[] && (ok(() -> fin(t, () -> err("interrupted"), st, S, tp, false)); break)
+			advance(tp); ep = Int(tp.step); sh = tape_schedule(tp)
+			(lo, sv, pd), s, live = live_epoch(t, m, run, ep, t._epochs, c, sh, () -> begin
+				lo, sv = fin(t, () -> epoch(tp, t._learning_rate, tol, c), st, S, tp, false)
+				sv && (st.bn_stats = extract_bn_stats(tp))
+				fin(t, () -> nothing, st, S, tp, sv)
+				pd = wr2 ? predictions(tp) : Float64[]
+				fin(t, () -> nothing, st, S, tp, false); (lo, sv, pd)
+			end)
+			es += s; tprint(t, m, run, ep, t._epochs, lo, ta, pd, s, sv, live, sh)
+			INTERRUPTED[] && exit(INTERRUPTED_EXIT)
 		end
-		sm && println(stderr)
-		fl = model_loss(ro[tr+1:end], tg[tr+1:end], m._loss, th)
-	elseif tr < p.rows
-		y = tg[tv+1:end]; r = vt(p.samples[tr*p.features+1:end], y)
-		fl = model_loss(r, y, m._loss, th); ed = [ts_dec(sc, x) for x in r]
+		st.bn_stats = extract_bn_stats(tp); inject_bn_stats(tp, st.bn_stats)
+		fin(t, () -> forward(tp), st, S, tp, false)
+		rp = predictions(tp); fl = model_loss(rp, ta, m._loss, th); pd = [ts_dec(sc, x) for x in rp]; ed = Float64[]
+		gw = ev && d._autoregressive || tr < p.rows ? with_weights(st.graph, tp) : nothing
+		vt(x, y) = with_tape(gw, x, y, g, c.precision, m._loss) do v
+			inject_bn_stats(v, st.bn_stats)
+			forward(v)
+			predictions(v)
+		end
+		if ev && d._autoregressive
+			empty!(pd); ro = Float64[]; f = p.features; sm = any(x -> x.c == 8, t._log_metrics)
+			for i in 0:length(p.samples)÷f-1
+				r = vt(p.samples[i*f+1:i*f+f], Float64[])
+				require(length(r) == 1, "autoregressive forward must produce one char ID")
+				push!(ro, r[1]); push!(pd, ts_dec(sc, r[1]))
+				sm && (print(stderr, predicted_char(pd[end])); flush(stderr))
+			end
+			sm && println(stderr)
+			fl = model_loss(ro[tr+1:end], tg[tr+1:end], m._loss, th)
+		elseif tr < p.rows
+			y = tg[tv+1:end]; r = vt(p.samples[tr*p.features+1:end], y)
+			fl = model_loss(r, y, m._loss, th); ed = [ts_dec(sc, x) for x in r]
+		end
+		r2 = tr == p.rows ? coefficient(p.targets, pd) : ev && d._autoregressive ? coefficient(p.targets[tr+1:end], pd[tr+1:end]) :
+			coefficient(p.targets[tv+1:end], ed)
+		isempty(ed) || (pd = ed)
+		fin(t, () -> nothing, st, S, tp, true)
+		TrainingReport(il, fl, ip, pd, r2, tape_tile(tp), tape_schedule(tp), run, Int(tp.step), (time_ns() - t0) / 1e9, es)
 	end
-	r2 = tr == p.rows ? coefficient(p.targets, pd) : ev && d._autoregressive ? coefficient(p.targets[tr+1:end], pd[tr+1:end]) :
-		coefficient(p.targets[tv+1:end], ed)
-	isempty(ed) || (pd = ed)
-	fin(t, () -> nothing, st, S, tp, true)
-	TrainingReport(il, fl, ip, pd, r2, tape_tile(tp), tape_schedule(tp), run, Int(tp.step), (time_ns() - t0) / 1e9, es)
 end
 with_weights(g::Graph, tp) = (g = deepcopy(g); g.parameters = weights(tp); g)
 
@@ -3171,12 +3181,22 @@ function Recipe.node_context(n::Node, rows, item)
 	checked_mul(max(1, count), item, "context bytes")
 end
 # recipe.rs 10643-13468: NativeTape, Buffer, Kernel, Cuda, Hsa, Gpu, NativeProgram, devices (no CPU device). Budget 72,000. Needs GPU.
-# Spike bindings (recipe-julia-spike, U0): dlopen/dlsym + ccall. Adapt to recipe.rs's Library/Cuda/Hsa structs.
+# Bind the system GPU drivers at runtime. No driver handles in the package image.
 const CU_SYMBOLS = (:cuInit, :cuDriverGetVersion, :cuDeviceGetCount, :cuDeviceGet, :cuDeviceGetName, :cuDeviceGetAttribute,
 	:cuDeviceTotalMem_v2, :cuCtxCreate_v2, :cuCtxDestroy_v2, :cuCtxSetCurrent, :cuCtxSynchronize, :cuModuleLoadData,
-	:cuModuleUnload, :cuModuleGetFunction, :cuMemAlloc_v2, :cuMemFree_v2, :cuMemcpyHtoD_v2, :cuMemcpyDtoH_v2, :cuLaunchKernel, :cuGetErrorName)
+	:cuModuleUnload, :cuModuleGetFunction, :cuFuncGetAttribute, :cuOccupancyMaxActiveBlocksPerMultiprocessor,
+	 :cuMemAlloc_v2, :cuMemFree_v2, :cuMemcpyHtoD_v2, :cuMemcpyDtoH_v2, :cuLaunchKernel, :cuGetErrorName)
 struct Drv; library::Ptr{Cvoid}; f::Dict{Symbol,Ptr{Cvoid}} end
-drv_open(lib, syms) = (l = Libdl.dlopen(lib; throw_error=false); l === nothing ? nothing : Drv(l, Dict(s => Libdl.dlsym(l, s) for s in syms)))
+function drv_open(lib, syms)
+	l = Libdl.dlopen(lib; throw_error=false)
+	l===nothing && return nothing
+	try
+		Drv(l,Dict(s => Libdl.dlsym(l,s) for s in syms))
+	catch
+		Libdl.dlclose(l)
+		rethrow()
+	end
+end
 cu_open() = drv_open(MR["nvidia-runtime"], CU_SYMBOLS)
 function cu_error(d::Drv, s::Cint)
 	n = Ref{Ptr{UInt8}}(C_NULL)
@@ -3192,7 +3212,7 @@ function cu_devices(d::Drv)
 		nm = zeros(UInt8, 256); cu_check(d, ccall(d.f[:cuDeviceGetName], Cint, (Ptr{UInt8}, Cint, Cint), nm, 256, h[]), "name query")
 		at(k) = (o = Ref{Cint}(0); cu_check(d, ccall(d.f[:cuDeviceGetAttribute], Cint, (Ref{Cint}, Cint, Cint), o, k, h[]), "attribute $k"); o[])
 		m = Ref{Csize_t}(0); cu_check(d, ccall(d.f[:cuDeviceTotalMem_v2], Cint, (Ref{Csize_t}, Cint), m, h[]), "VRAM size")
-		CuDevice(i, h[], unsafe_string(pointer(nm)), "sm_$(at(Cint(75)))$(at(Cint(76)))", at(Cint(16)), m[])  # compute major/minor, SM count
+		CuDevice(i, h[], String(nm[1:something(findfirst(iszero,nm),257)-1]), "sm_$(at(Cint(75)))$(at(Cint(76)))", at(Cint(16)), m[])  # compute major/minor, SM count
 	end
 end
 const HS_SYMBOLS = (:hsa_init, :hsa_shut_down, :hsa_status_string, :hsa_iterate_agents, :hsa_agent_get_info,
@@ -3217,7 +3237,7 @@ hs_iterate(f) = (c = Collected(UInt64[]); GC.@preserve c f(@cfunction(hs_collect
 hs_agents(d) = hs_iterate((cb, p) -> hs_check(d, ccall(d.f[:hsa_iterate_agents], Cint, (Ptr{Cvoid}, Ptr{Cvoid}), cb, p), "agent iteration"))
 hs_pools(d, a::UInt64) = hs_iterate((cb, p) -> hs_check(d, ccall(d.f[:hsa_amd_agent_iterate_memory_pools], Cint, (UInt64, Ptr{Cvoid}, Ptr{Cvoid}), a, cb, p), "pool iteration"))
 hs_info(d, a::UInt64, k, ::Type{T}) where {T} = (o = Ref{T}(); hs_check(d, ccall(d.f[:hsa_agent_get_info], Cint, (UInt64, Cint, Ptr{Cvoid}), a, k, o), "agent info $k"); o[])
-hs_info_string(d, a::UInt64, k) = (b = zeros(UInt8, 64); hs_check(d, ccall(d.f[:hsa_agent_get_info], Cint, (UInt64, Cint, Ptr{UInt8}), a, k, b), "agent info $k"); unsafe_string(pointer(b)))
+hs_info_string(d, a::UInt64, k) = (b = zeros(UInt8, 64); hs_check(d, ccall(d.f[:hsa_agent_get_info], Cint, (UInt64, Cint, Ptr{UInt8}), a, k, b), "agent info $k"); String(b[1:something(findfirst(iszero,b),65)-1]))
 function hs_pool(d, agent::UInt64, mask::UInt32)
 	for p in hs_pools(d, agent)
 		s, f = Ref{UInt32}(99), Ref{UInt32}(0)
@@ -3237,11 +3257,749 @@ hs_symbol_info(d, s::UInt64, k, ::Type{T}) where {T} = (o = Ref{T}(zero(T)); hs_
 function hs_allocate(d, pool::UInt64, n::Integer, agent::UInt64)
 	o = Ref{Ptr{Cvoid}}(C_NULL)
 	hs_check(d, ccall(d.f[:hsa_amd_memory_pool_allocate], Cint, (UInt64, Csize_t, UInt32, Ref{Ptr{Cvoid}}), pool, n, 0, o), "allocation")
-	hs_check(d, ccall(d.f[:hsa_amd_agents_allow_access], Cint, (UInt32, Ref{UInt64}, Ptr{UInt32}, Ptr{Cvoid}), 1, Ref(agent), C_NULL, o[]), "allow access")
+	try
+		hs_check(d, ccall(d.f[:hsa_amd_agents_allow_access], Cint, (UInt32, Ref{UInt64}, Ptr{UInt32}, Ptr{Cvoid}), 1, Ref(agent), C_NULL, o[]), "allow access")
+	catch
+		hs_free(d,o[])
+		rethrow()
+	end
 	o[]
 end
 hs_free(d, p::Ptr{Cvoid}) = hs_check(d, ccall(d.f[:hsa_amd_memory_pool_free], Cint, (Ptr{Cvoid},), p), "free")
 hs_copy(d, dst::Ptr, src::Ptr, n) = hs_check(d, ccall(d.f[:hsa_memory_copy], Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), dst, src, n), "copy")
+
+struct HSA
+	agent::UInt64
+	cpu::UInt64
+	vram::UInt64
+	kernarg::UInt64
+end
+struct CUDA
+	handle::Cint
+	sm_lds::Int
+	registers::Int
+	threads::Int
+end
+mutable struct Gpu
+	name::String
+	native_target::BackendTarget
+	memory::UInt64
+	cus::Int
+	wave::Int
+	workgroup::Int
+	shared_limit::Int
+	driver::Drv
+	device::Union{HSA,CUDA}
+	dispatch::ReentrantLock
+	context::Ptr{Cvoid}
+	completion::UInt64
+end
+function card(name,t,m,cu,w,wg,lds,d,device)
+	require(cu>0 && w>0 && wg>=w && lds>0,"$name has no resident wave")
+	Gpu(name,t,m,cu,w,wg,lds,d,device,ReentrantLock(),C_NULL,0)
+end
+function load_amd()
+	d = hs_open()
+	d===nothing && err("AMD runtime is absent")
+	hs_check(d,ccall(d.f[:hsa_init],Cint,()),"initialization")
+	gpus = Gpu[]
+	try
+		cpus = filter(a->hs_info(d,a,17,UInt32)==0,hs_agents(d))
+		isempty(cpus) && err("AMD CPU agent is absent")
+		cpu = first(cpus)
+		for h in hs_devices(d)
+			h.target in ("gfx900","gfx1101") || continue
+			a = h.agent
+			(hs_info(d,a,0xa114,UInt64)&1)==0 || continue
+			query(k) = Int(hs_info(d,a,k,UInt32))
+			node, workgroup, cus = query(0xa004),query(8),query(0xa014)
+			cus<=h.cus || err("AMD cooperative CU count exceeds available CUs")
+			props = readlines("/sys/class/kfd/kfd/topology/nodes/$node/properties")
+			prop(k) = parse(Int,split(first(filter(s->startswith(s,k*" "),props)))[2])
+			gfx = prop("gfx_target_version")
+			target = "gfx$(gfx÷10000)$(gfx÷100%100)$(gfx%100)"
+			target == h.target || err("AMD agent and KFD target disagree")
+			mem = Ref{UInt64}(0)
+			pool = hs_pool(d,a,UInt32(4))
+			hs_check(d,ccall(d.f[:hsa_amd_memory_pool_get_info], Cint,(UInt64,Cint,Ref{UInt64}),pool,2,mem),"VRAM size")
+			dev = HSA(a,cpu,pool,hs_pool(d,cpu,UInt32(1)))
+			push!(gpus,card("amd$(length(gpus))",BackendTarget(Amd,target),mem[],cus,h.wave,workgroup,prop("lds_size_in_kb")*1024,d,dev))
+		end
+		isempty(gpus) && err("AMD GPU for gfx900 or gfx1101 is absent")
+		gpus
+	catch
+		ccall(d.f[:hsa_shut_down],Cint,())
+		rethrow()
+	end
+end
+function load_nvidia()
+	d = cu_open()
+	d===nothing && err("NVIDIA runtime is absent")
+	gpus = Gpu[]
+	for h in cu_devices(d)
+		h.target in ("sm_37","sm_52") || continue
+		at(k) = (o = Ref{Cint}(0); cu_check(d,ccall(d.f[:cuDeviceGetAttribute],Cint,(Ref{Cint},Cint,Cint),o,k,h.handle),"attribute $k"); Int(o[]))
+		at(18)==0 || continue
+		dev = CUDA(h.handle,at(81),at(82),at(39))
+		push!(gpus,card("nv$(length(gpus))",BackendTarget(Nvidia,h.target),h.memory,h.sms,at(10),at(1),min(at(8),dev.sm_lds),d,dev))
+	end
+	isempty(gpus) && err("NVIDIA GPU for sm_37 or sm_52 is absent")
+	gpus
+end
+const DEVICES = Gpu[]
+const INIT = ReentrantLock()
+function Recipe.devices()
+	lock(INIT) do
+		if isempty(DEVICES)
+			errors = String[]
+			for loader in (load_amd,load_nvidia)
+				try
+					append!(DEVICES,loader())
+				catch e
+					e isa Union{RecipeError,ErrorException,Base.IOError,SystemError} || rethrow()
+					push!(errors,sprint(showerror,e))
+				end
+			end
+			isempty(DEVICES) && err(join(errors,"; "))
+			atexit(close_devices)
+		end
+		DEVICES
+	end
+end
+hostname() = strip(read("/etc/hostname",String))
+function Recipe.device(name=nothing)
+	gpus = devices()
+	if name===nothing
+		length(gpus)==1 || err("multiple GPUs require named selection")
+		return first(gpus)
+	end
+	for g in gpus
+		g.name == name && return g
+	end
+	err("GPU $(fmts(name)) is absent")
+end
+function Recipe.selected_gpu()
+	n = get(ENV,"RECIPE_DEVICE",nothing)
+	n===nothing && return device()
+	for g in devices()
+		(g.name==n || "$(hostname()):$(g.name)"==n) && return g
+	end
+	err("GPU $(fmts(n)) is absent")
+end
+Recipe.native_target_label(t::BackendTarget) = t.architecture
+function activate(g)
+	d = g.driver
+	if g.device isa CUDA
+		if g.context==C_NULL
+			ptr = Ref{Ptr{Cvoid}}(C_NULL)
+			cu_check(d,ccall(d.f[:cuCtxCreate_v2],Cint,(Ref{Ptr{Cvoid}},Cuint,Cint),ptr,0,g.device.handle),"context creation")
+			g.context=ptr[]
+		end
+		cu_check(d,ccall(d.f[:cuCtxSetCurrent],Cint,(Ptr{Cvoid},),g.context),"context")
+	end
+end
+function close_devices()
+	shutdown = nothing
+	for g in DEVICES
+		lock(g.dispatch) do
+			d = g.driver
+			if g.device isa HSA
+				g.completion != 0 && ccall(d.f[:hsa_signal_destroy],Cint,(UInt64,),g.completion)
+				g.context != C_NULL && ccall(d.f[:hsa_queue_destroy],Cint,(Ptr{Cvoid},),g.context)
+				shutdown = d
+			elseif g.context != C_NULL
+				ccall(d.f[:cuCtxDestroy_v2],Cint,(Ptr{Cvoid},),g.context)
+			end
+			g.context=C_NULL
+			g.completion=0
+		end
+	end
+	shutdown===nothing || ccall(shutdown.f[:hsa_shut_down],Cint,())
+	empty!(DEVICES)
+end
+
+
+function schedule(g, graph, rows, precision)
+	v(k) = Int(narrow(natural(replace(k,'-'=>' '),MR[k]), replace(k,'-'=>' ')))
+	param(k) = v("contraction-"*k)
+	shapes = native_contraction_shapes(graph,rows)
+	limits = Tile(1,1,1)
+	best, dominant = -1,0
+	directions(s) = (s.forward,s.gradient,s.previous)
+	for (i,s) in enumerate(shapes)
+		s===nothing && continue
+		for t in directions(s)
+			limits = Tile(max(limits.m,t.m),max(limits.n,t.n),max(limits.k,t.k))
+		end
+		t = s.gradient
+		work = checked_mul(checked_mul(Int(t.m),Int(t.n),"native contraction output work"),Int(t.k),"native contraction work")
+		if work>best
+			best, dominant = work,i
+		end
+	end
+	t = dominant==0 ? limits : shapes[dominant].gradient
+	fr, ck = param("fragment-k"),param("chunk-k")
+	ck % fr == 0 || err("contraction chunk K must be a multiple of the staging fragment")
+	aligned = true
+	for node in graph.nodes
+		node.op==PAttention || continue
+		heads = integer_argument(node.argument[1],"attention heads")
+		heads>0 || err("attention heads are empty")
+		aligned &= (node.output.channels÷heads)%fr == 0
+	end
+	matrix = g.native_target.backend==Amd && startswith(g.native_target.architecture,"gfx11") &&
+		precision in (FP16,BF16,INT8,INT4) && min(t.m,t.n,t.k)>=fr && aligned
+	waves = g.native_target.backend==Nvidia ? 1 :
+		matrix ? clamp(cld(Int(t.m),fr),1,param("matrix-max-waves-per-workgroup")) : param("resident-waves-per-workgroup")
+	block = checked_mul(g.wave,waves,"native contraction workgroup")
+	# Reserve capacity for concurrent waves before choosing a tile.
+	available = g.shared_limit÷bytes(precision)
+	budget = available÷waves
+	rm = min(param("register-m"),Int(limits.m))
+	rn = min(param("register-n"),Int(limits.n),max(available÷block÷(rm+1),1))
+	ratio = cld(bytes(native_precision(precision).state),bytes(precision))
+	tile(z) = native_contraction_tile(z,rm,rn,block,budget,ck,ratio,matrix)
+	cs = Union{Nothing,NativeContractionTiles}[]
+	shared,owned = 1,1
+	for s in shapes
+		if s===nothing
+			push!(cs,nothing)
+			continue
+		end
+		c = NativeContractionTiles(tile(s.forward),tile(s.gradient),tile(s.previous),s.gradient,s.parameters)
+		push!(cs,c)
+		for x in directions(c)
+			shared = max(shared,Int(native_contraction_shared_values(x,rm,rn,block,ck,ratio,matrix)))
+			lanes = checked_mul(max(Int(x.m)÷rm,1),max(Int(x.n)÷rn,1),"native contraction lane count")
+			owned = max(owned,cld(cld(Int(x.k),ck),max(block÷lanes,2)))
+		end
+	end
+	extent = dominant==0 ? tile(t) : cs[dominant].gradient
+	at = native_attention_tiles(graph,budget,v("attention-query-tile"))
+	for (j,x) in enumerate(at)
+		x===nothing && continue
+		shared = max(shared,Int(native_attention_shared_values(x,x.m==graph.nodes[j].output.length)))
+	end
+	reg = checked_mul(rm,rn,"native contraction register tile")
+	reduction = checked_mul(reg+rn,ratio,"native contraction register reduction")
+	base = narrow(align(length(graph.parameters),NATIVE_SCRATCH_ROW_VALUES),"native gradient scratch base")
+	plan = NativeSchedule(matrix,block,extent,rm,rn,reg,fr,ck,checked_mul(owned,reg,"native contraction chunk buffer"),
+		checked_mul(owned,rn,"native contraction chunk bias buffer"),base,shared,cs,at)
+	plan, reduction, waves
+end
+
+
+mutable struct Buffer
+	gpu::Gpu
+	address::VP
+	size::Int
+end
+function allocate(g, n)
+	n>=0 && UInt64(n)<=g.memory || err("GPU allocation exceeds device memory")
+	activate(g)
+	d = g.driver
+	addr = if g.device isa HSA
+		hs_allocate(d,g.device.vram,max(n,1),g.device.cpu)
+	else
+		p = Ref{UInt64}(0)
+		cu_check(d,ccall(d.f[:cuMemAlloc_v2],Cint,(Ref{UInt64},Csize_t),p,max(n,1)),"allocation")
+		VP(p[])
+	end
+	Buffer(g,addr,n)
+end
+function Base.close(b::Buffer)
+	p = b.address
+	p==C_NULL && return
+	g = b.gpu
+	activate(g)
+	d = g.driver
+	if g.device isa HSA
+		hs_free(d,p)
+	else
+		cu_check(d,ccall(d.f[:cuMemFree_v2],Cint,(UInt64,),UInt(p)),"free")
+	end
+	b.address = C_NULL
+end
+function transfer(b::Buffer,host::Vector{UInt8},offset,upload)
+	g = b.gpu
+	n = length(host)
+	label = upload ? "GPU byte write" : "GPU read"
+	require(b.address != C_NULL && offset>=0 && checked_add(offset,n,label)<=b.size, "$label exceeds buffer")
+	n==0 && return
+	activate(g)
+	d = g.driver
+	p = b.address+offset
+	if g.device isa HSA
+		GC.@preserve host begin
+			h = pointer(host)
+			upload ? hs_copy(d,p,h,n) : hs_copy(d,h,p,n)
+		end
+	elseif upload
+		cu_check(d,ccall(d.f[:cuMemcpyHtoD_v2],Cint,(UInt64,Ptr{UInt8},Csize_t),UInt(p),host,n),"upload")
+	else
+		cu_check(d,ccall(d.f[:cuCtxSynchronize],Cint,()),"synchronization")
+		cu_check(d,ccall(d.f[:cuMemcpyDtoH_v2],Cint,(Ptr{UInt8},UInt64,Csize_t),host,UInt(p),n),"download")
+	end
+	nothing
+end
+function packed(v,c)
+	w = bytes(c)
+	o = Vector{UInt8}(undef,checked_mul(length(v),w,"GPU float upload"))
+	for (j,x) in enumerate(v)
+		n = pack(c,Float64(x))
+		for k in 1:w
+			o[(j-1)*w+k] = n % UInt8
+			n >>= 8
+		end
+	end
+	o
+end
+function download(b::Buffer,n,c,off=0)
+	w = bytes(c)
+	size = checked_mul(n,w,"GPU float download")
+	require(off>=0 && size<=b.size-off,"GPU read exceeds buffer")
+	raw = Vector{UInt8}(undef,size)
+	transfer(b,raw,off,false)
+	y = Vector{Float64}(undef,n)
+	for i in 1:n
+		h = UInt64(0)
+		for k in w:-1:1
+			h = (h<<8) | raw[(i-1)*w+k]
+		end
+		y[i] = unpack(c,h)
+	end
+	y
+end
+
+
+struct Kernel
+	object::UInt64
+	layout::String
+	groups::UInt32
+	block::UInt32
+	fixed::UInt32
+	kernarg::Int
+	private::UInt32
+end
+thread_count(k) = TOOL.gthreads((groups=k.groups,block=k.block))
+mutable struct Program
+	gpu::Gpu
+	artifact::NativeArtifact
+	plan::NativeSchedule
+	handle::UInt64
+	forward::Kernel
+	epoch::Kernel
+	load::Union{Nothing,Kernel}
+	dynamic::Int
+	gradient_values::Int
+	args::VP
+	argbytes::Int
+end
+function hs_queue(g)
+	g.context != C_NULL && return
+	d = g.driver
+	q = Ref{VP}(C_NULL)
+	hs_check(d,ccall(d.f[:hsa_queue_create],Cint,(UInt64,UInt32,UInt32,VP,VP,UInt32,UInt32,Ref{VP}),
+		g.device.agent,256,2,C_NULL,C_NULL,typemax(UInt32),typemax(UInt32),q),"cooperative queue creation")
+	try
+		s = Ref{UInt64}(0)
+		hs_check(d,ccall(d.f[:hsa_signal_create],Cint,(Int64,UInt32,Ptr{UInt64},Ref{UInt64}),0,0,C_NULL,s),"signal creation")
+		g.context,g.completion = q[],s[]
+	catch
+		ccall(d.f[:hsa_queue_destroy],Cint,(VP,),q[])
+		rethrow()
+	end
+end
+function hs_module(g,a)
+	d = g.driver
+	reader,exe = Ref{UInt64}(0),Ref{UInt64}(0)
+	hs_check(d,ccall(d.f[:hsa_code_object_reader_create_from_memory],Cint,(Ptr{UInt8},Csize_t,Ref{UInt64}),
+		a,length(a),reader),"native code-object reader")
+	try
+		hs_check(d,ccall(d.f[:hsa_executable_create_alt],Cint,(Cint,Cint,VP,Ref{UInt64}),1,0,C_NULL,exe),"native executable creation")
+		hs_check(d,ccall(d.f[:hsa_executable_load_agent_code_object],Cint,(UInt64,UInt64,UInt64,VP,VP),
+			exe[],g.device.agent,reader[],C_NULL,C_NULL),"native code-object load")
+		hs_check(d,ccall(d.f[:hsa_executable_freeze],Cint,(UInt64,VP),exe[],C_NULL),"native executable freeze")
+		exe[]
+	catch
+		exe[] != 0 && ccall(d.f[:hsa_executable_destroy],Cint,(UInt64,),exe[])
+		rethrow()
+	finally
+		ccall(d.f[:hsa_code_object_reader_destroy],Cint,(UInt64,),reader[])
+	end
+end
+function hs_kernel(g,mod,name,layout,waves)
+	d = g.driver
+	s = Ref{UInt64}(0)
+	hs_check(d,ccall(d.f[:hsa_executable_get_symbol_by_name],Cint,(UInt64,Cstring,Ref{UInt64},Ref{UInt64}),
+		mod,name*".kd",Ref(g.device.agent),s),"kernel lookup")
+	info(k,T=UInt32) = hs_symbol_info(d,s[],k,T)
+	fixed = info(13)
+	geo = amd_resources(g.cus,g.wave,g.workgroup,g.shared_limit,waves,(shared=fixed,max_block=g.workgroup))
+	Kernel(info(22,UInt64),layout,geo.groups,geo.block,fixed,info(11),info(14))
+end
+
+# The implicit block is part of the kernel argument segment. The cooperative
+# grid's sync record follows the largest segment, shared by serialized launches.
+const IMPLICIT_BYTES = 256
+const GRID_PTR_OFFSET = 88
+const GRID_BYTES = 48
+const GRID_GROUPS_OFFSET = 40
+struct Packet
+	header::UInt16
+	setup::UInt16
+	bx::UInt16
+	by::UInt16
+	bz::UInt16
+	reserved::UInt16
+	gx::UInt32
+	gy::UInt32
+	gz::UInt32
+	private::UInt32
+	group::UInt32
+	object::UInt64
+	kernarg::VP
+	padding::UInt64
+	signal::UInt64
+end
+function hs_launch(p,k,args,shared)
+	g = p.gpu
+	d = g.driver
+	count = Int(k.groups)
+	0<count<=typemax(UInt16) && 0<k.block<=typemax(UInt16) || err("native AMD grid size is invalid")
+	size = sizeof(Packet)
+	size==64 || err("native HSA packet size is invalid")
+	argv = p.args
+	sync = argv+p.argbytes
+	ccall(:memset,VP,(VP,Cint,Csize_t),argv,0,p.argbytes+GRID_BYTES)
+	off = 0
+	for (word,kind) in zip(args,k.layout)
+		width = kind-'0'
+		off = align(off,width)
+		require(off+width<=k.kernarg && k.kernarg<=p.argbytes,"native HSA KERNARG layout is invalid")
+		if width==8
+			unsafe_store!(Ptr{UInt64}(argv+off),word)
+		else
+			unsafe_store!(Ptr{UInt32}(argv+off),word % UInt32)
+		end
+		off+=width
+	end
+	implicit = align(off,8)
+	k.kernarg==implicit+IMPLICIT_BYTES || err("native HSA KERNARG layout is invalid")
+	unsafe_store!(Ptr{UInt32}(sync+GRID_GROUPS_OFFSET),k.groups)
+	unsafe_store!(Ptr{UInt64}(argv+implicit+GRID_PTR_OFFSET),UInt64(sync))
+	hs_queue(g)
+	q = g.context
+	base = unsafe_load(Ptr{VP}(q+8))
+	doorbell = unsafe_load(Ptr{UInt64}(q+16))
+	n = unsafe_load(Ptr{UInt32}(q+24))
+	base != C_NULL && ispow2(n) || err("invalid HSA dispatch queue")
+	value = Packet(1,1,k.block,1,1,0,thread_count(k),1,1,k.private,shared,k.object,argv,0,g.completion)
+	# Resolve all functions before claiming a slot. Publish the ready header last.
+	store = d.f[:hsa_signal_store_screlease]
+	wait_signal = d.f[:hsa_signal_wait_scacquire]
+	ccall(store,Cvoid,(UInt64,Int64),g.completion,1)
+	i = ccall(d.f[:hsa_queue_add_write_index_scacq_screl],UInt64,(VP,UInt64),q,1)
+	packet = base+Int(i & UInt64(n-1))*size
+	unsafe_store!(Ptr{Packet}(packet),value)
+	unsafe_store!(Ptr{UInt32}(packet),UInt32(2 | 2<<9 | 2<<11 | 1<<16),:release)
+	ccall(store,Cvoid,(UInt64,Int64),doorbell,reinterpret(Int64,i))
+	s = ccall(wait_signal,Int64,(UInt64,Cint,Int64,UInt64,Cint),g.completion,0,0,typemax(UInt64),1)
+	s==0 || err("native AMD dispatch failed")
+	nothing
+end
+
+
+function cu_module(g,artifact)
+	d = g.driver
+	handle = Ref{VP}(C_NULL)
+	last(artifact)==0 || err("native PTX is not terminated")
+	cu_check(d,ccall(d.f[:cuModuleLoadData],Cint,(Ref{VP},Ptr{UInt8}),handle,artifact),"native module load")
+	UInt64(handle[])
+end
+function cu_kernel(g,mod,name,layout,waves,dynamic)
+	d = g.driver
+	dev = g.device
+	h = Ref{VP}(C_NULL)
+	cu_check(d,ccall(d.f[:cuModuleGetFunction],Cint,(Ref{VP},VP,Cstring),h,VP(mod),name),"native symbol lookup")
+	function attr(k)
+		x = Ref{Cint}(0)
+		cu_check(d,ccall(d.f[:cuFuncGetAttribute],Cint,(Ref{Cint},Cint,VP),x,k,h[]),"native function attribute")
+		Int(x[])
+	end
+	limit, fixed, regs = attr(0),attr(1),attr(4)
+	require(limit>0 && fixed>=0 && regs>0,"NVIDIA native symbol resources are invalid")
+	require(min(dev.registers÷(regs*g.wave), dev.threads÷g.wave)>0,"NVIDIA native symbol has no resident wave")
+	geo = nvidia_resources(g.cus,g.wave,g.workgroup,g.shared_limit,dev.sm_lds,waves,(shared=fixed,max_block=limit))
+	active = Ref{Cint}(0)
+	cu_check(d,ccall(d.f[:cuOccupancyMaxActiveBlocksPerMultiprocessor],Cint,(Ref{Cint},VP,Cint,Csize_t),
+		active,h[],geo.block,dynamic),"native occupancy query")
+	active[]>0 || err("NVIDIA native symbol has no resident workgroup")
+	Kernel(UInt64(h[]),layout,geo.groups,geo.block,fixed,0,0)
+end
+function cu_launch(p,k,args,dynamic)
+	d = p.gpu.driver
+	GC.@preserve args begin
+		ptrs = VP[pointer(args,i) for i in eachindex(args)]
+		cu_check(d,ccall(d.f[:cuLaunchKernel],Cint,(VP,Cuint,Cuint,Cuint,Cuint,Cuint,Cuint,Cuint,VP,Ptr{VP},VP),
+			VP(k.object),k.groups,1,1,k.block,1,1,dynamic,C_NULL,ptrs,C_NULL),"native dispatch")
+	end
+end
+
+
+function unload(g,mod)
+	d = g.driver
+	if g.device isa HSA
+		ccall(d.f[:hsa_executable_destroy],Cint,(UInt64,),mod)
+	else
+		ccall(d.f[:cuModuleUnload],Cint,(VP,),VP(mod))
+	end
+end
+function Base.close(p::Program)
+	g = p.gpu
+	lock(g.dispatch) do
+		p.handle==0 && return
+		activate(g)
+		try
+			p.args==C_NULL || hs_free(g.driver,p.args)
+		finally
+			unload(g,p.handle)
+			p.handle,p.args=0,C_NULL
+		end
+	end
+end
+function native_program(g,graph,rows,pr,loss)
+	sc,reg,waves = schedule(g,graph,rows,pr)
+	a = compile_model(g.native_target,graph,pr,loss,rows,sc)
+	isempty(a.artifact) && err("native artifact is empty")
+	reduction = checked_mul(Int(sc.block),reg,"native contraction lane reduction")
+	gradient = native_gradient_values(length(graph.parameters),sc.contractions)
+	dyn = checked_mul(max(Int(sc.shared_values),reduction),bytes(pr),"native model shared memory")
+	amd = g.device isa HSA
+	lock(g.dispatch) do
+		activate(g)
+		h = amd ? hs_module(g,a.artifact) : cu_module(g,a.artifact)
+		args = C_NULL
+		try
+			kernel(name,layout,mem) = amd ? hs_kernel(g,h,name,layout,waves) : cu_kernel(g,h,name,layout,waves,mem)
+			fw = kernel(NATIVE_FORWARD_SYMBOL,NATIVE_FORWARD_LAYOUT,dyn)
+			ep = kernel(NATIVE_EPOCH_SYMBOL,a.precision.epoch_layout,dyn)
+			ld = isempty(a.storage) ? nothing : kernel(NATIVE_MODEL_LOAD_SYMBOL,NATIVE_MODEL_LOAD_LAYOUT,0)
+			for k in (fw,ep,ld)
+				k===nothing && continue
+				k.block==sc.block || err("native kernel block differs from schedule")
+				dyn+k.fixed <= g.shared_limit || err("native model exceeds resident device shared memory")
+			end
+			sz = align(max(fw.kernarg,ep.kernarg,ld===nothing ? 0 : ld.kernarg),8)
+			if amd
+				args = hs_allocate(g.driver,g.device.kernarg,sz+GRID_BYTES,g.device.agent)
+			end
+			Program(g,a,sc,h,fw,ep,ld,dyn,gradient,args,sz)
+		catch
+			args==C_NULL || hs_free(g.driver,args)
+			unload(g,h)
+			rethrow()
+		end
+	end
+end
+function launch(p,k,argv)
+	INTERRUPTED[] && err("interrupted before native dispatch")
+	length(argv)==length(k.layout) || err("native argument count is invalid")
+	args = UInt64[x isa Buffer ? UInt64(x.address) : x for x in argv]
+	g = p.gpu
+	dyn = k===p.load ? 0 : p.dynamic
+	require(dyn+k.fixed<=g.shared_limit,"native shared memory exceeds device limit")
+	lock(g.dispatch) do
+		p.handle != 0 || err("native program is closed")
+		activate(g)
+		Base.disable_sigint() do
+			g.device isa HSA ? hs_launch(p,k,args,dyn+k.fixed) : cu_launch(p,k,args,dyn)
+		end
+	end
+	nothing
+end
+
+
+mutable struct Tape
+	program::Program
+	precision::NativePrecision
+	buffers::Vector{Buffer}
+	bn::Vector{Tuple{Int,Int}}
+	best_loss::Vector{Float64}
+	rows::UInt32
+	parameters::Int
+	step::UInt32
+	output::Int
+end
+function sync_gpu(g)
+	g.device isa CUDA || return
+	activate(g)
+	cu_check(g.driver,ccall(g.driver.f[:cuCtxSynchronize],Cint,()),"synchronization")
+end
+function release(p,buffers)
+	try
+		sync_gpu(p.gpu)
+	finally
+		try
+			for b in Iterators.reverse(buffers)
+				close(b)
+			end
+		finally
+			close(p)
+		end
+	end
+end
+Base.close(t::Tape) = release(t.program,t.buffers)
+function Recipe.native_tape(graph::Graph,samples,targets,g,pr,loss)
+	input, output = elements(graph.input),elements(graph.output)
+	require(input>0 && !isempty(samples) && length(samples)%input==0,
+		"model input batch expected a nonempty multiple of $input values, received $(length(samples))")
+	rows = UInt32(narrow(length(samples)÷input,"native rows"))
+	expected = checked_mul(Int(rows),output,"target batch")
+	require(isempty(targets) || length(targets)==expected,"target batch expected 0 or $expected values, received $(length(targets))")
+	n = length(graph.parameters)
+	state = graph.state
+	for (x,role) in ((state.moments,"saved optimizer moments"),(state.variances,"saved optimizer variances"),(graph.frozen,"frozen parameters"))
+		isempty(x) || length(x)==n || err("$role have the wrong shape")
+	end
+	best = isempty(state.best_loss) ? [Inf,NaN,NaN,Inf] : copy(state.best_loss)
+	length(best)==4 || err("saved loss state is invalid")
+	step = UInt32(narrow(state.epoch,"optimizer epoch"))
+	bn = [(i,x.output.channels) for (i,x) in enumerate(graph.nodes) if x.op==PNormalize && x.argument[1]==0.0]
+	p = native_program(g,graph,Int(rows),pr,loss)
+	buffers = Buffer[]
+	function send(x)
+		b = allocate(g,length(x))
+		push!(buffers,b)
+		transfer(b,x,0,true)
+		b
+	end
+	try
+		c = p.artifact.precision
+		l = p.artifact.layout
+		clear(n) = send(zeros(UInt8,max(1,n)))
+		# Buffer order matches the twelve pointer arguments to recipe_model_epoch.
+		send(packed(samples,c.model))
+		send(packed(isempty(targets) ? [0.0] : targets,c.model))
+		w = send(packed(n==0 ? [0.0] : graph.parameters,c.model))
+		isempty(graph.frozen) ? clear(n) : send(graph.frozen)
+		for v in (state.moments,state.variances)
+			isempty(v) ? clear(max(1,n)*bytes(c.state)) : send(packed(v,c.state))
+		end
+		clear(checked_mul(max(p.gradient_values,1),bytes(c.model),"native gradient allocation"))
+		clear(bytes(c.state))
+		clear(length(samples)*bytes(c.model))
+		clear(l.values_bytes)
+		clear(l.contexts_bytes)
+		clear(l.adjoints_bytes)
+		if p.load!==nothing
+			storage = send(p.artifact.storage)
+			launch(p,p.load,(w,storage,thread_count(p.load)))
+			sync_gpu(g)
+			close(pop!(buffers))
+		end
+		Tape(p,c,buffers,bn,best,rows,n,step,output)
+	catch
+		release(p,buffers)
+		rethrow()
+	end
+end
+function Recipe.with_tape(f,args...)
+	t = native_tape(args...)
+	try
+		f(t)
+	finally
+		close(t)
+	end
+end
+function Recipe.forward(t::Tape)
+	p = t.program
+	b = t.buffers
+	launch(p,p.forward,(b[1],b[3],b[10],b[11],t.rows,thread_count(p.forward)))
+end
+function Recipe.inject_bn_stats(t::Tape,stats)
+	expected = sum(x->2*x[2],t.bn;init=0)
+	expected==length(stats) || err("batch normalization expected $expected saved statistics, received $(length(stats))")
+	offset = 0
+	for (node,channels) in t.bn
+		data = packed(@view(stats[offset+1:offset+2channels]),t.precision.model)
+		transfer(t.buffers[11],data,t.program.artifact.layout.contexts[node],true)
+		offset+=2channels
+	end
+	nothing
+end
+function Recipe.extract_bn_stats(t::Tape)
+	stats = Float64[]
+	for (node,channels) in t.bn
+		append!(stats,download(t.buffers[11],2channels,t.precision.model,t.program.artifact.layout.contexts[node]))
+	end
+	stats
+end
+function Recipe.predictions(t::Tape)
+	offsets = t.program.artifact.layout.values
+	isempty(offsets) && err("native model has no output arena")
+	y = download(t.buffers[10],Int(t.rows)*t.output,t.precision.model,last(offsets))
+	all(isfinite,y) || err("device $(t.program.gpu.name) produced a nonfinite prediction")
+	y
+end
+function Recipe.epoch(t::Tape,rate,tolerance,c)
+	require(t.step>0,"optimizer epoch is absent")
+	p,s = t.program,t.precision.state
+	b1,b2 = below_one(s,c.beta1),below_one(s,c.beta2)
+	values = (rate,b1,b2,powi(b1,t.step),powi(b2,t.step),optimizer_epsilon(s,c.epsilon),c.decay)
+	encoded = map(x->pack(s,x),values)
+	launch(p,p.epoch,(t.buffers...,t.rows,thread_count(p.epoch),encoded...,t.step))
+	loss = first(download(t.buffers[8],1,s))
+	loss,observe(t,loss,tolerance)
+end
+function Recipe.observe(t::Tape,loss,tol)
+	old,prev,arm,saved = t.best_loss
+	best = loss<old ? loss : old
+	trigger = isfinite(arm) && loss>prev*(2-tol) && tol>0
+	t.best_loss[1] = best
+	t.best_loss[2] = loss
+	t.best_loss[3] = trigger ? NaN : isfinite(prev) && prev<saved && loss<saved ? best : arm
+	trigger && (t.best_loss[4]=best)
+	trigger
+end
+function Recipe.advance(t::Tape)
+	t.step < typemax(UInt32) || err("optimizer epoch overflows")
+	t.step += UInt32(1)
+end
+Recipe.weights(t::Tape) = download(t.buffers[3],t.parameters,t.precision.model)
+Recipe.optimizer_state(t::Tape) = (weights(t),download(t.buffers[5],t.parameters,t.precision.state),download(t.buffers[6],t.parameters,t.precision.state))
+function Recipe.capture(t::Tape,g::Graph)
+	g.parameters,g.state.moments,g.state.variances = optimizer_state(t)
+	g.state.epoch = Int(t.step)
+	g.state.best_loss = copy(t.best_loss)
+	nothing
+end
+Recipe.tape_tile(t::Tape) = t.program.plan.tile
+function Recipe.tape_schedule(t::Tape)
+	fmt(e) = "$(e.m)x$(e.n)x$(e.k)"
+	items = [(fmt(c.forward),fmt(c.gradient),fmt(c.previous)) for c in t.program.plan.contractions if c!==nothing]
+	isempty(items) && return ""
+	x = items[1][1]
+	all(z->z==x,Iterators.flatten(items)) ? x : join((join(row,'/') for row in items),' ')
+end
+Recipe.print_devices(t::Tape) = println(stderr,hostname(),":",t.program.gpu.name,".",label(t.precision.model))
+function Recipe.checkpoint(path,schema,stored,t::Tape)
+	if isfile(path)
+		existing = try
+			last(load_semantic(path))
+		catch e
+			e isa RecipeError || rethrow()
+			nothing
+		end
+		if existing!==nothing && !isempty(existing)
+			best = existing[1].state.best_loss
+			!isempty(best) && first(best)<=t.best_loss[1] && return
+		end
+	end
+	capture(t,stored.graph)
+	save_semantic(path,schema,[stored])
+end
+
 end
 
 # ==== ML ====
@@ -3278,16 +4036,26 @@ const MSE = LossFunction(0)
 function Recipe.graph_inputs(g::Graph, X, Y, n, gpu, p)
 	k = checked_mul(n, elements(g.input), "estimator input slice")
 	isempty(g.nodes) && return X[1:n*elements(g.output)]
-	t = native_tape(g, X[1:k], Float64[], gpu, p, MSE); forward(t); predictions(t)
+	with_tape(g, X[1:k], Float64[], gpu, p, MSE) do t
+		forward(t)
+		predictions(t)
+	end
 end
 Recipe.surrogate_model(h) = Model([Block(Operation(:layer, h), ATanh, nothing, 0x0000, false), Block(Operation(:layer, 1), ALinear, nothing, 0x0000, false)], MSE, 0x0000)
 function Recipe.fit_surrogate(s::Shape, X, Y, h, gpu, c::Config)
 	require(!isempty(Y), "surrogate requires teacher outputs"); n = length(Y)
 	require(length(X) == checked_mul(n, elements(s), "surrogate samples"), "surrogate sample batch is invalid")
 	P = Prepared(copy(X), copy(Y), 1, n, n, elements(s), DataSchema(), nothing, false, Float64[], Float64[], UInt64[], PredictorProgram[])
-	g = compile(surrogate_model(h), P, Y, n, gpu, c, true); t = native_tape(g, X, Y, gpu, c.precision, MSE)
-	for _ in 1:c.surrogate_epochs advance(t); epoch(t, c.surrogate_rate, 0.0, c) end
-	capture(t, g); fill!(g.frozen, 0x01); g
+	g = compile(surrogate_model(h), P, Y, n, gpu, c, true)
+	with_tape(g, X, Y, gpu, c.precision, MSE) do t
+		for _ in 1:c.surrogate_epochs
+			advance(t)
+			epoch(t, c.surrogate_rate, 0.0, c)
+		end
+		capture(t, g)
+	end
+	fill!(g.frozen, 0x01)
+	g
 end
 
 # ---- predictor programs ----
