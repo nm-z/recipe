@@ -1268,6 +1268,315 @@ end
 # ==== BUNDLE ====
 @sec BUNDLE begin
 # recipe.rs 5751-6893 (mod bundle): .ogdl save/load/restore, artifact key, run_infer. Budget 32,000. Parity: bundle bytes.
+# Uses QUANT decompress(::StorageFormat, bytes::Vector{UInt8}, codebook::Vector{Float64}, count) → Vector{Float64},
+# GRAPH refresh_storage (encode_graph_storage). Rust FromStr/from_utf8/io::Error texts are replicated for error parity.
+const H = "recipe-native-model"
+# Rust io::Error Display
+oe(e) = (n = e isa SystemError ? e.errnum : e isa Base.IOError ? -e.code : 0; n > 0 ? "$(Libc.strerror(n)) (os error $n)" : sprint(showerror, e))
+# Rust unsigned FromStr (T = Int stands for usize), f64 FromStr; errors read "invalid <role>: <ParseError>"
+function pu(s, ::Type{T}, r) where {T}
+	isempty(s) && err("invalid $r: cannot parse integer from empty string")
+	t = s[1] == '+' && ncodeunits(s) > 1 ? SubString(s, 2) : s
+	all(c -> '0' <= c <= '9', t) || err("invalid $r: invalid digit found in string")
+	v = tryparse(T, t); v === nothing ? err("invalid $r: number too large to fit in target type") : v
+end
+const FRX = r"^[+-]?(?:inf|infinity|nan|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:e[+-]?[0-9]+)?)$"i
+# Julia rejects literals that round to 0 or ±Inf; Rust returns them
+pu(s, ::Type{Float64}, r) = isempty(s) ? err("invalid $r: cannot parse float from empty string") :
+	occursin(FRX, s) ? (x = tryparse(Float64, s); x === nothing && (x = Float64(parse(BigFloat, s))); isnan(x) && s[1] == '-' ? -NaN : x) :
+	err("invalid $r: invalid float literal")
+va(x, T, r) = x === nothing ? err("$r is absent") : pu(x, T, r)
+vs(x, T, r) = T[pu(v, T, r) for v in split(x)]
+function unhex(v, r)
+	require(iseven(ncodeunits(v)), "$r has an odd hexadecimal width")
+	try return hex2bytes(v) catch end
+	b = codeunits(v)
+	map(1:2:length(b)) do i
+		h = String(b[i:i+1]); occursin(r"^\+?[0-9a-fA-F]+$", h) ? parse(UInt8, lstrip(h, '+'); base=16) : err("invalid $r: invalid digit found in string")
+	end
+end
+"Rust from_utf8 error: (valid_up_to, error_len or nothing)."
+function u8e(b)
+	i, n = 1, length(b)
+	while i <= n
+		c = b[i]; c < 0x80 && (i += 1; continue)
+		w = 0xc2 <= c <= 0xdf ? 2 : 0xe0 <= c <= 0xef ? 3 : 0xf0 <= c <= 0xf4 ? 4 : 0
+		w == 0 && return (i - 1, 1)
+		lo, hi = c == 0xe0 ? (0xa0, 0xbf) : c == 0xed ? (0x80, 0x9f) : c == 0xf0 ? (0x90, 0xbf) : c == 0xf4 ? (0x80, 0x8f) : (0x80, 0xbf)
+		for k in 1:w-1
+			i + k > n && return (i - 1, nothing)
+			x = b[i+k]; (k == 1 ? lo <= x <= hi : 0x80 <= x <= 0xbf) || return (i - 1, k)
+		end
+		i += w
+	end
+end
+function untext(v, r)
+	b = unhex(v, r); s = String(copy(b)); isvalid(s) && return s
+	u, l = u8e(b)
+	err("invalid $r: " * (l === nothing ? "incomplete utf-8 byte sequence from index $u" : "invalid utf-8 sequence of $l bytes from index $u"))
+end
+"Rust split_once(c).unwrap_or((s, \"\"))"
+sp1(s, c) = (x = split(s, c; limit=2); (x[1], get(x, 2, "")))
+bv(v, r) = v == "0" ? false : v == "1" ? true : err("invalid $r")
+J(v, d=' ') = join((x isa AbstractFloat ? fmtd(x) : string(x) for x in v), d)
+
+# ---- model text ----
+act(v) = v <= 15 ? Activation(v) : err("invalid activation $v")
+rt(r) = r.kind == :layer ? "layer,$(r.a)" : r.kind == :conv ? "conv,$(r.a),$(r.b)" : "activation,$(Int(r.act))"
+function rp(v)
+	f = split(v, ','); g(k) = get(f, k, nothing)
+	f[1] == "layer" ? Residual(:layer, va(g(2), Int, "residual layer width"), 0, ALinear) :
+	f[1] == "conv" ? Residual(:conv, va(g(2), Int, "residual filters"), va(g(3), Int, "residual kernel"), ALinear) :
+	f[1] == "activation" ? Residual(:activation, 0, 0, act(va(g(2), UInt8, "residual activation"))) : err("invalid residual $(fmts(v))")
+end
+const OT = ((:layer, "layer", "layer width"), (:pool, "pool", "pool size"), (:attention, "attn", "attention heads"), (:rnn, "rnn", "RNN width"),
+	(:gru, "gru", "GRU width"), (:lstm, "lstm", "LSTM width"), (:perceptron, "perc", "perceptron width"))
+const OK, ON = Dict(v => (k, d) for (k, v, d) in OT), Dict(k => v for (k, v) in OT)
+ot(o) = (k = o.kind; k == :conv ? "conv,$(o.a),$(o.b)" : k == :estimator ? "estimator,$(o.est.name),$(o.est.param)" :
+	k == :residual ? "residual," * join(rt.(o.parts), ';') : k == :moe ? "moe,$(o.a)," * join(rt.(o.parts), ';') : "$(ON[k]),$(o.a)")
+const EST = Dict("kmeans" => (fit_kmeans, cluster_estimator), "knn" => (fit_knn, neighbor_estimator), "svm" => (fit_svm, valid_estimator),
+	"forest" => (fit_forest, positive_estimator), "bayes" => (fit_bayes, valid_estimator), "cbst" => (fit_catboost, valid_estimator),
+	"xgbst" => (fit_xgboost, valid_estimator), "lgbm" => (fit_lightgbm, valid_estimator))
+est(n, p) = haskey(EST, n) ? Estimator(EST[n]..., p, String(n)) : err("invalid estimator $(fmts(n))")
+function opn(v)
+	n, r = sp1(v, ','); f = split(r, ','); g(k) = get(f, k, nothing)
+	haskey(OK, n) && return Operation(OK[n][1], va(r, Int, OK[n][2]))
+	n == "conv" ? Operation(:conv, va(g(1), Int, "convolution filters"), va(g(2), Int, "convolution kernel")) :
+	n == "estimator" ? (p = va(g(2), Int, "estimator parameter"); Operation(:estimator, 0, 0, est(f[1], p), Residual[])) :
+	n == "residual" ? Operation(:residual, 0, 0, nothing, isempty(r) ? Residual[] : rp.(split(r, ';'))) :
+	n == "moe" ? (t = sp1(r, ','); Operation(:moe, va(t[1], Int, "MoE top-k"), 0, nothing, Residual[rp(s) for s in split(t[2], ';') if !isempty(s)])) :
+	err("invalid model operation $(fmts(n))")
+end
+bt(b) = "$(ot(b.operation))|$(Int(b.activation))|$(b.normalization === nothing ? 0 : Int(b.normalization) + 1)|$(b.quantization)|$(Int(b.profile))"
+function blk(v)
+	f = split(v, '|'); require(length(f) == 5, "semantic model block has the wrong width")
+	z = va(f[3], UInt8, "block normalization")
+	z > 2 && err("invalid block normalization")
+	Block(opn(f[1]), act(va(f[2], UInt8, "block activation")), z == 0 ? nothing : BlockNormalization(z - 1),
+		va(f[4], UInt16, "block quantization"), bv(f[5], "block quantization profile"))
+end
+mt(m) = bt.(m._blocks)
+same_model(a, b) = a._loss.c == b._loss.c && a._quantization == b._quantization && mt(a) == mt(b)
+
+# ---- semantic graphs ----
+raw_weight(v) = StoredWeight(StorageFormat(0), length(v), collect(reinterpret(UInt8, v)), Float64[], copy(v))
+function semantic_graph(s::StoredGraph)
+	g = s.graph; ts = StoredWeight[]; ps = PredictorProgram[]
+	for (i, n) in enumerate(g.nodes)
+		n.parameters == 0 && continue
+		n.offset + n.parameters <= length(g.parameters) || err("model parameter span is invalid")
+		e = get(g.stored, i, nothing); e === nothing && (e = raw_weight(g.parameters[n.offset+1:n.offset+n.parameters]))
+		require(e.count == n.parameters && length(e.arithmetic) == n.parameters, "model tensor $(i - 1) has the wrong shape")
+		push!(ts, e)
+	end
+	for n in g.nodes
+		n.op == PPredictor || continue
+		o, c = n.program_offset, n.program_offset + 2n.program_count
+		c <= length(g.programs) || err("fitted estimator program span is invalid")
+		push!(ps, PredictorProgram(g.programs[o+1:c], rs(Int, max(n.argument[1], 0.0)), rs(Int, max(n.argument[2], 0.0)), zeros(n.parameters)))
+	end
+	SemanticGraph(s.model, s.precision, g.input, g.output, copy(s.inputs), copy(s.outputs), ts, ps, copy(g.frozen), deepcopy(g.state),
+		copy(s.norm_mean), copy(s.norm_scale), s.target_min, s.target_span, copy(s.bn_stats), s.artifact)
+end
+function prec(v)
+	f = split(v); require(length(f) == 5, "arithmetic format has the wrong width")
+	x = ntuple(k -> pu(f[k+1], UInt8, ("arithmetic bits", "arithmetic exponent", "arithmetic mantissa", "storage mantissa")[k]), 4)
+	c = saved(f[1], x); c === nothing ? err("saved arithmetic format $(f[1]) $(join(x, ' ')) is unavailable") : c
+end
+mutable struct SB
+	m::Union{Nothing,Tuple{UInt8,UInt16}}; bl::Vector{Block}; i::Vector{String}; o::Vector{String}; is::Union{Nothing,Shape}; os::Union{Nothing,Shape}
+	p::Union{Nothing,Compute}; t::Vector{StoredWeight}; pr::Vector{PredictorProgram}; fz::Vector{UInt8}; st::TrainingState
+	nm::Vector{Float64}; ns::Vector{Float64}; tmin::Float64; tsp::Float64; bn::Vector{Float64}; a::String
+end
+SB() = SB(nothing, Block[], String[], String[], nothing, nothing, nothing, StoredWeight[], PredictorProgram[], UInt8[], TrainingState(), Float64[], Float64[], 0.0, 0.0, Float64[], "")
+function finish(b::SB)
+	b.is === nothing && err("semantic model has no input shape"); b.os === nothing && err("semantic model has no output shape")
+	b.m === nothing && err("semantic model is absent")
+	require(!isempty(b.bl), "semantic model has no blocks")
+	require(b.m[1] in (0, 1, 2, 3, 4, 6), "saved model loss $(b.m[1]) is unavailable")
+	m = Model(b.bl, LossFunction(b.m[1]), b.m[2])
+	require(length(b.i) == elements(b.is), "semantic model input schema has the wrong width")
+	require(length(b.o) == elements(b.os), "semantic model output schema has the wrong width")
+	require(length(b.nm) == length(b.ns) && (isempty(b.nm) || length(b.nm) == length(b.i)), "semantic model normalization stats have the wrong width")
+	require(!isempty(b.a), "native artifact identity is absent")
+	require(length(b.fz) == sum((t.count for t in b.t); init=0), "semantic model frozen weights are incomplete")
+	for (n, v) in (("moments", b.st.moments), ("variances", b.st.variances))
+		require(isempty(v) || length(v) == length(b.fz), "semantic model $n are incomplete")
+	end
+	require(length(b.pr) == count(k -> k.operation.kind == :estimator, b.bl), "semantic model fitted estimator programs are incomplete")
+	b.p === nothing && err("semantic model has no arithmetic format")
+	SemanticGraph(m, b.p, b.is, b.os, b.i, b.o, b.t, b.pr, b.fz, b.st, b.nm, b.ns, b.tmin, b.tsp, b.bn, b.a)
+end
+function stored_weight(f, n, cb, x)
+	b = unhex(x, "semantic tensor bytes")
+	c = cb == "-" ? Float64[] : [pu(v, Float64, "semantic codebook value") for v in split(cb, ',')]
+	a = f == 0 ? (require(length(b) == checked_mul(n, 8, "semantic tensor size"), "semantic raw tensor has the wrong size"); collect(reinterpret(Float64, b))) :
+		decompress(StorageFormat(f), b, c, n)
+	StoredWeight(StorageFormat(f), n, b, c, a)
+end
+# builder fields filled from a value list: kind => (field, element type, role); state fields go to b.st
+const VL = Dict("frozen" => (:fz, UInt8, "frozen weight"), "moments" => (:moments, Float64, "Adam moment"), "variances" => (:variances, Float64, "Adam variance"),
+	"best_loss" => (:best_loss, Float64, "best loss"), "trained_samples" => (:trained_samples, UInt64, "trained sample identity"),
+	"norm_mean" => (:nm, Float64, "normalization mean"), "norm_scale" => (:ns, Float64, "normalization scale"), "bn_stats" => (:bn, Float64, "batch normalization statistics"),
+	"epoch" => (:epoch, Int, "epoch"), "training_rows" => (:training_rows, Int, "training rows"), "target_min" => (:tmin, Float64, "target minimum"),
+	"target_span" => (:tsp, Float64, "target span"))
+ext(p) = splitext(basename(p))[2] == ".ogdl"
+function Recipe.load_semantic(p)
+	require(ext(p), "model path requires .ogdl")
+	d = isdir(p) ? err("cannot read $p: Is a directory (os error 21)") : try read(p, String) catch e; err("cannot read $p: $(oe(e))") end
+	isvalid(d) || err("cannot read $p: stream did not contain valid UTF-8")
+	sc, gs, b = nothing, SemanticGraph[], nothing
+	for l in eachsplit(d, '\n')
+		l = strip(l); (isempty(l) || l == H) && continue
+		if l == "schema"
+			require(sc === nothing && b === nothing, "semantic model has more than one schema"); sc = Tuple{String,String}[]; continue
+		elseif l == "graph"
+			require(sc !== nothing, "semantic model has no schema"); b === nothing || push!(gs, finish(b)); b = SB(); continue
+		end
+		k, v = sp1(l, ' ')
+		if b === nothing
+			sc === nothing && err("semantic schema value precedes schema"); push!(sc, (String(k), String(v))); continue
+		end
+		if haskey(VL, k)
+			f, T, r = VL[k]; o = hasfield(TrainingState, f) ? b.st : b
+			setfield!(o, f, fieldtype(typeof(o), f) <: Vector ? vs(v, T, r) : pu(v, T, r))
+		elseif k == "model"
+			f = split(v); require(length(f) == 2, "semantic model header has the wrong width")
+			require(b.m === nothing, "semantic graph has more than one model")
+			b.m = (va(f[1], UInt8, "semantic model loss"), va(f[2], UInt16, "semantic model quantization"))
+		elseif k == "block"
+			b.m === nothing && err("semantic block precedes model"); push!(b.bl, blk(v))
+		elseif k == "arithmetic" b.p = prec(v)
+		elseif k == "in" push!(b.i, untext(v, "model input"))
+		elseif k == "out" push!(b.o, untext(v, "model output"))
+		elseif k == "shape"
+			s = vs(v, Int, "model shape"); require(length(s) == 4, "semantic model shape has the wrong width")
+			b.is, b.os = Shape(s[1], s[2]), Shape(s[3], s[4])
+		elseif k == "tensor"
+			f = split(v); require(length(f) == 4, "semantic tensor has the wrong width")
+			push!(b.t, stored_weight(va(f[1], UInt16, "semantic tensor format"), va(f[2], Int, "semantic tensor count"), f[3], f[4]))
+		elseif k == "predictor"
+			f = vs(v, Float64, "fitted estimator program")
+			require(length(f) >= 3 && iseven(length(f) - 3), "fitted estimator program has the wrong width")
+			sl(x, r) = (j = rs(Int64, x); j >= 0 && x - trunc(x) == 0 ? j : err("invalid fitted estimator $r"))
+			push!(b.pr, (l = sl(f[1], "locals"); s = sl(f[2], "stack"); PredictorProgram(f[4:end], l, s, zeros(sl(f[3], "table width")))))
+		elseif k == "artifact" b.a = untext(v, "native artifact identity")
+		else err("invalid semantic model value: $l")
+		end
+	end
+	b === nothing || push!(gs, finish(b))
+	require(!isempty(gs), "model has no graphs")
+	sc === nothing && err("semantic model has no schema")
+	(sc, gs)
+end
+Recipe.save_semantic(p, sc, gs) = (c = load_config(); save_semantic_graphs(p, sc, [(refresh_storage(s.graph, c); semantic_graph(s)) for s in gs]))
+function Recipe.save_semantic_graphs(p, sc, gs)
+	require(ext(p), "save requires an .ogdl model"); require(!isempty(gs), "model bundle has no graphs")
+	d = IOBuffer(); print(d, H, "\n    schema\n")
+	F(k, v) = print(d, "        ", k, ' ', v, '\n')
+	for (k, v) in sc F(k, v) end
+	for s in gs
+		print(d, "    graph\n"); F("model", "$(s.model._loss.c) $(s.model._quantization)")
+		for b in s.model._blocks F("block", bt(b)) end
+		for n in s.inputs F("in", bytes2hex(codeunits(n))) end
+		for n in s.outputs F("out", bytes2hex(codeunits(n))) end
+		f, v = saved_fields(s.precision); F("arithmetic", "$f $(J(v))")
+		F("shape", "$(s.input.channels) $(s.input.length) $(s.output.channels) $(s.output.length)")
+		for t in s.tensors F("tensor", "$(t.format.code) $(t.count) $(isempty(t.codebook) ? "-" : J(t.codebook, ',')) $(bytes2hex(t.bytes))") end
+		for q in s.predictors F("predictor", "$(q.locals) $(q.stack) $(length(q.table)) $(J(q.code))") end
+		t = s.state
+		for (k, v) in (("frozen", J(s.frozen)), ("moments", J(t.moments)), ("variances", J(t.variances)), ("best_loss", J(t.best_loss)),
+			("epoch", t.epoch), ("training_rows", t.training_rows), ("trained_samples", J(t.trained_samples)), ("norm_mean", J(s.norm_mean)), ("norm_scale", J(s.norm_scale)))
+			F(k, v)
+		end
+		s.target_span != 0 && (F("target_min", fmtd(s.target_min)); F("target_span", fmtd(s.target_span)))
+		isempty(s.bn_stats) || F("bn_stats", J(s.bn_stats))
+		require(!isempty(s.artifact), "native artifact identity is absent"); F("artifact", bytes2hex(codeunits(s.artifact)))
+	end
+	# publish atomically through an exclusively created temporary sibling
+	n, Fs, h = 0, Base.Filesystem, nothing
+	t = ""
+	while h === nothing
+		t = "$(splitext(p)[1]).ogdl.$(getpid()).$n.tmp"
+		h = try Fs.open(t, Fs.JL_O_WRONLY | Fs.JL_O_CREAT | Fs.JL_O_EXCL, 0o666) catch e
+			e isa Base.IOError && e.code == Base.UV_EEXIST ? (n += 1; nothing) : err("cannot write $t: $(oe(e))")
+		end
+	end
+	try
+		try write(h, take!(d)); r = ccall(:fsync, Cint, (Cint,), h.handle); r == 0 || throw(SystemError("fsync", Libc.errno())); close(h)
+		catch e; close(h); err("cannot write $t: $(oe(e))") end
+		try Fs.rename(t, p) catch e; err("cannot publish $p: $(oe(e))") end
+	catch
+		rm(t; force=true); rethrow()
+	end
+	nothing
+end
+same_structure(a, b) = a.precision == b.precision && a.input == b.input && a.output == b.output && a.inputs == b.inputs && a.outputs == b.outputs &&
+	same_model(a.model, b.model) && length(a.tensors) == length(b.tensors) && all(x.format.code == y.format.code && x.count == y.count for (x, y) in zip(a.tensors, b.tensors)) &&
+	length(a.frozen) == length(b.frozen)
+"Rust `{:?}` of Compute."
+cdbg(c) = (L(l) = "FloatLayout { sign: $(l.sign), exp: $(l.exp), man: $(l.man) }";
+	c.kind == :int ? "Int(IntFormat { bits: $(c.i.bits) })" : "$(uppercasefirst(string(c.kind)))(FloatFormat { arithmetic: $(L(c.f.arithmetic)), storage: $(L(c.f.storage)) })")
+function Recipe.bundle_artifact_key(m, sc, pr, g, tg)
+	d = IOBuffer(); print(d, H); for (k, v) in sc print(d, k, ':', v, ';') end
+	print(d, tg, "precision:", cdbg(pr), ";loss:", m._loss.c, ";quant:", m._quantization, ";blocks:", join(mt(m), '/'), ';')
+	for n in g.nodes print(d, "node:", n.offset, ':', n.parameters, ':', reinterpret(UInt64, n.argument[9]), ':', elements(n.output), ';') end
+	h = 0xcbf29ce484222325; for c in take!(d) h = (h ⊻ c) * 0x100000001b3 end
+	"recipe-native-" * string(h; base=16, pad=16)
+end
+function Recipe.restore(p, sc, gs, ids)
+	ispath(p) || return save_semantic(p, sc, gs)
+	ss, st = load_semantic(p); cu = semantic_graph.(gs)
+	if ss == sc && length(st) == length(cu) && all(same_structure(a, b) for (a, b) in zip(st, cu))
+		for (c, s) in zip(gs, st)
+			sb, cb = s.state.training_rows, c.graph.state.training_rows
+			if sb != 0
+				require(!isempty(s.state.trained_samples), "resume rejected: saved model has no training membership identity")
+				require(cb <= length(ids), "current training membership is incomplete")
+				t = Set(s.state.trained_samples); o = count(in(t), @view ids[cb+1:end])
+				require(o == 0, "resume rejected: $o evaluation samples were previously trained, current boundary is $cb and saved boundary was $sb")
+			end
+			q(a, b) = length(a) == length(b) && all(map(===, a, b))
+			require(q(c.norm_mean, s.norm_mean) && q(c.norm_scale, s.norm_scale) && c.target_min === s.target_min && c.target_span === s.target_span,
+				"resume rejected: fitted preprocessing differs, current boundary is $cb and saved boundary was $sb")
+		end
+		for (c, s) in zip(gs, st)
+			g = c.graph; r = g.state.training_rows; k = 0
+			for (i, n) in enumerate(g.nodes)
+				n.parameters == 0 && continue
+				k += 1; k > length(s.tensors) && err("saved semantic tensor is absent")
+				e = s.tensors[k]; require(e.count == n.parameters, "saved semantic tensor has the wrong shape")
+				g.parameters[n.offset+1:n.offset+n.parameters] = e.arithmetic
+				i <= length(g.stored) && (g.stored[i] = e.format.code != 0 ? e : nothing)
+			end
+			require(k == length(s.tensors), "saved semantic tensors are incomplete")
+			g.state = s.state; g.frozen = s.frozen; g.state.training_rows = r
+		end
+		return
+	end
+	print(stderr, "mismatch: overwrite $p? Y/n "); flush(stderr)
+	a = try readline(stdin; keep=true) catch e; err("cannot read answer: $(oe(e))") end
+	require(!isempty(a) && strip(a) in ("", "y", "Y"), "model mismatch not overwritten")
+	save_semantic(p, sc, gs)
+end
+"run_infer(path, input, forward(::SemanticGraph, samples) → Vector{Float64})"
+function Recipe.run_infer(p, x, fw)
+	_, gs = load_semantic(p); f = gs[1]
+	require(length(x) == length(f.inputs), "model input expected $(length(f.inputs)) values, received $(length(x))")
+	v = Dict{String,Float64}(zip(f.inputs, x)); r = Float64[]
+	for s in gs
+		y = Float64[haskey(v, n) ? v[n] : err("input $(fmts(n)) is absent") for n in s.inputs]
+		if !isempty(s.norm_mean)
+			require(length(s.norm_mean) == length(y), "model normalization expected $(length(s.norm_mean)) values, received $(length(y))")
+			y = [(a - m) / c for (a, m, c) in zip(y, s.norm_mean, s.norm_scale)]
+		end
+		r = collect(Float64, fw(s, y))
+		s.target_span > 0 && (r = [s.target_min + s.target_span * logistic(z) for z in r])
+		require(length(r) == length(s.outputs), "model output expected $(length(s.outputs)) values, received $(length(r))")
+		for (n, z) in zip(s.outputs, r) v[n] = z end
+	end
+	r
+end
 end
 
 # ==== QUANT ====
@@ -1277,9 +1586,327 @@ end
 
 # ==== API ====
 @sec API begin
-# recipe.rs 7104-7243, 9032-9277, 18707-18717, 18853-19621 and cli.rs: Model DSL, Recipe, losses, metrics, Train, reports, CLI. Budget 36,000.
-# Placeholder until the API section lands: usage check only.
-Recipe.julia_main() = (println(stderr, "usage: recipe [--device <name>] <source.jl> [export]"); Cint(2))
+# recipe.rs 7104-7243, 9032-9277, 15440-15510 (Data builders, IntoDataSources), 18707-18717, 18853-19621 and cli.rs. Budget 36,000.
+# Chaining: `x.name(args…)` on RecipeApi/Model/Data/Train/TrainingReport calls R_/M_/D_/T_/P_name(x, args…) here; `_` fields read raw.
+# Other sections' fields read here: gpu.native_target (GPU selected_gpu), tape.step (GPU NativeTape). output_bias_offset is 0-based.
+# Stub contracts used: selection(::StorageFormat)::Union{Nothing,UInt16}, quantization(code)::String, epoch(tape, lr, tol, cfg) → (loss, saved),
+# restore(path, schema, [stored], identities) mutates stored, run_infer(path, input, (::SemanticGraph, samples) → predictions).
+const Run, Loss, R2, Time, Epoch, blck, atvn, norm, tok, quant, tile = Metric.(0:10)
+const all = [Run, Time, Epoch, R2, Loss, blck, atvn, norm, quant, tile]
+const mse, rmse, huber, mae, bce, ce, focal = LossFunction.((0, 1, 2, 3, 4, 4, 6))
+const recipe, auto, adamw, z_score, batch = RecipeApi(), Auto(), Adamw(), ZScore(), Batch()
+"Names a script sees (Rust `use recipe::*`); explicit imports shadow Base's `all`."
+const PRE = (:recipe, :auto, :layer, :conv, :linear, :cos, :elu, :exp, :gelu, :leak, :ln, :log, :prelu, :relu, :selu, :sigmoid, :silu,
+	:tan, :tanh, :adamw, :mse, :rmse, :huber, :mae, :bce, :ce, :focal, :Run, :Loss, :R2, :Time, :Epoch, :blck, :atvn, :norm, :tok,
+	:quant, :tile, :all, :z_score, :batch)
+for (T, p) in ((RecipeApi, :R_), (Model, :M_), (Data, :D_), (Train, :T_), (TrainingReport, :P_))
+	@eval Base.getproperty(x::$T, s::Symbol) = hasfield($T, s) ? getfield(x, s) : (a...) -> getfield(@__MODULE__, Symbol($(QuoteNode(p)), s))(x, a...)
+end
+"`unwrap_or_else(|e| panic!(\"{e}\"))`."
+pk(f) = try f() catch e; e isa RecipeError ? panic(e.msg) : rethrow() end
+
+# ---- Model DSL (7104-7243, 9032-9132) ----
+layer(w::Integer) = Residual(:layer, w, 0, ALinear)
+conv(f::Integer, k::Integer) = Residual(:conv, f, k, ALinear)
+aname(a::Activation) = lowercase(string(a)[2:end])
+for a in instances(Activation)
+	n = Symbol(aname(a)); r = :(Residual(:activation, 0, 0, $a))
+	n in (:cos, :exp, :log, :tan, :tanh) ? @eval(Base.$n() = $r) : n == :huber || @eval($n() = $r)
+	a == ALinear || @eval $(Symbol(:M_, n))(m::Model) = M_activate(m, $a)
+end
+oname(o::Operation) = o.kind == :estimator ? o.est.name : o.kind == :attention ? "attn" : o.kind == :perceptron ? "perc" : string(o.kind)
+nname(n::BlockNormalization) = n == NBatch ? "bnorm" : "lnorm"
+prof(q) = selection(StorageFormat(q)) !== nothing
+mpush(m::Model, o::Operation) = Model([m._blocks; Block(o, ALinear, nothing, m._quantization, prof(m._quantization))], m._loss, m._quantization)
+mlast(m::Model, f, msg) = (isempty(m._blocks) && panic(msg); Model([m._blocks[1:end-1]; f(m._blocks[end])], m._loss, m._quantization))
+M_activate(m::Model, a::Activation) = mlast(m, b -> (b.normalization === nothing || panic("activation must precede normalization"); with(b; activation=a)), "activation requires a preceding block")
+for (n, k) in ((:layer, :layer), (:pool, :pool), (:attn, :attention), (:rnn, :rnn), (:gru, :gru), (:lstm, :lstm), (:perc, :perceptron))
+	@eval $(Symbol(:M_, n))(m::Model, w::Integer) = mpush(m, Operation($(QuoteNode(k)), Int(w)))
+end
+M_conv(m::Model, f::Integer, k::Integer) = mpush(m, Operation(:conv, Int(f), Int(k)))
+for (n, f, v) in ((:kmeans, :fit_kmeans, :cluster_estimator), (:knn, :fit_knn, :neighbor_estimator), (:svm, :fit_svm, :valid_estimator),
+		(:forest, :fit_forest, :positive_estimator), (:bayes, :fit_bayes, :valid_estimator), (:cbst, :fit_catboost, :valid_estimator),
+		(:xgbst, :fit_xgboost, :valid_estimator), (:lgbm, :fit_lightgbm, :valid_estimator))
+	a = v == :valid_estimator ? () : (:(p::Integer),)
+	@eval $(Symbol(:M_, n))(m::Model, $(a...)) = mpush(m, Operation(:estimator, 0, 0, Estimator($f, $v, $(isempty(a) ? 0 : :(Int(p))), $(string(n))), Residual[]))
+end
+M_res(m::Model, p) = mpush(m, Operation(:residual, 0, 0, nothing, collect(Residual, p)))
+M_moe(m::Model, k::Integer, p) = mpush(m, Operation(:moe, Int(k), 0, nothing, collect(Residual, p)))
+"NormalizationSelector: `batch`, or a width → Residual function (`layer`) whose Residual is a layer."
+nsel(::Batch) = NBatch
+nsel(f) = f(0).kind == :layer ? NLayer : panic("normalization selector must be batch or layer")
+M_norm(m::Model, s) = mlast(m, b -> with(b; normalization=nsel(s)), "normalization requires a preceding block")
+M_loss(m::Model, l::LossFunction) = Model(m._blocks, l, m._quantization)
+function M_quantize(m::Model, f::Integer, b::Integer, v::Integer)
+	q = (f % UInt16) << 12 | (v % UInt16) << 8 | UInt16(b % UInt8)
+	isempty(m._blocks) ? Model(m._blocks, m._loss, q) : mlast(m, x -> with(x; quantization=q, profile=prof(q)), "")
+end
+"Rust Qi(.0, .1, QiSuffix{nf, k}): `q[0]`, `q[1]`, `q.nf`, `q.k`, `q.k.s` …"
+struct Qk; _model::Model; s::Model; m::Model; l::Model end
+struct Qi; _0::Model; _1::Model; nf::Model; k::Qk end
+struct Iq; xxs::Model; xs::Model; s::Model; m::Model; nl::Model end
+Base.getproperty(k::Qk, s::Symbol) = hasfield(Qk, s) ? getfield(k, s) : getproperty(getfield(k, :_model), s)
+Base.getindex(q::Qi, i::Integer) = i == 0 ? q._0 : i == 1 ? q._1 : throw(BoundsError(q, i))
+function M_qi(m::Model, b::Integer)
+	b in (2, 3, 4, 5, 6, 8) || panic("qi bits must be 2, 3, 4, 5, 6, or 8")
+	q(v) = M_quantize(m, 0, b, v); Qi(q(0), q(1), q(2), Qk(q(3), q(4), q(5), q(6)))
+end
+M_iq(m::Model, b::Integer) = (1 <= b <= 4 || panic("iq bits must be 1 through 4"); Iq((M_quantize(m, 1, b, v) for v in 1:5)...))
+function Recipe.description(m::Model, ms)
+	h(v) = any(x -> x.c == v, ms); bs = m._blocks
+	o = !isempty(bs) && (b = bs[end]; b.operation.kind == :layer && b.operation.a == 1 && b.activation == ALinear && b.normalization === nothing)
+	ns(b) = join([h(5) ? [oname(b.operation)] : []; h(6) && b.activation != ALinear ? [aname(b.activation)] : [];
+		h(7) && b.normalization !== nothing ? [nname(b.normalization)] : []; h(9) && b.quantization != 0 ? [quantization(b.quantization)] : []], ".")
+	join(filter(!isempty, map(ns, bs[1:end-o])), "/")
+end
+
+# ---- losses, Recipe (9133-9277) ----
+Recipe.loss_name(l::LossFunction) = ("mse", "rmse", "huber", "mae", "bce", "", "focal")[l.c+1]
+function Recipe.loss_value(l::LossFunction, p::Float64, t::Float64, th::Float64)
+	d = p - t; q = clamp(logistic(p), eps(), 1.0 - eps()); c = l.c
+	c <= 1 ? d * d : c == 2 ? (abs(d) <= th ? 0.5 * d * d : th * (abs(d) - 0.5 * th)) : c == 3 ? abs(d) :
+	c == 4 ? -t * llog(q) - (1.0 - t) * llog(1.0 - q) : c == 6 ? (k = t >= 0.5 ? q : 1.0 - q; -powi(1.0 - k, 2) * llog(k)) : NaN
+end
+Recipe.data_sources(::Auto) = String[]
+Recipe.data_sources(s::AbstractString) = [String(s)]
+Recipe.data_sources(v) = String[String(x) for x in v]
+R_data(::RecipeApi, s) = Data(data_sources(s), String[], s isa Auto, String[], String[], false, false, 1.0, nothing)
+R_model(::RecipeApi) = Model(Block[], mse, 0x0000)
+R_train(::RecipeApi) = Train(1, 0.001, Metric[], 1.0, nothing, nothing, nothing, FP64)
+function R_infer(::RecipeApi, path, input)
+	p = pk(() -> resolve_path(path)); g = pk(selected_gpu)
+	pk(() -> run_infer(p, input, (s, x) -> begin
+		t = native_tape(materialize_saved_graph(s, x, g, load_config()), x, Float64[], g, s.precision, s.model._loss)
+		inject_bn_stats(t, s.bn_stats); forward(t); predictions(t)
+	end))
+end
+D_target(d::Data, x) = with(d; _target=data_sources(x))
+D_exclude(d::Data, x) = with(d; _exclusions=data_sources(x))
+D_test(d::Data, x) = with(d; _tests=data_sources(x))
+D_set(d::Data, x) = with(d; _sources=[d._sources; String(x)])
+D_broadcast(d::Data) = with(d; _broadcast=true)
+D_norm(d::Data, ::ZScore) = with(d; _normalize=true)
+D_split(d::Data, f::Real) = with(d; _split=Float64(f))
+
+# ---- Train builder (18853-18924) ----
+T_f(t::Train, e::Integer, m::Integer) = (e != 0 && m != 0 && e + m < 64 || panic("f requires a representation no wider than 64 bits"); with(t; _precision=Compute(:f, computed(UInt8(e), UInt8(m)))))
+pick(b, ks, vs, n) = (i = findfirst(==(b), ks); i === nothing ? panic("$n bits must be $(join(ks[1:end-1], ", ")), or $(ks[end])") : vs[i])
+T_fp(t::Train, b::Integer) = with(t; _precision=pick(b, (8, 16, 32, 64), (FP8, FP16, FP32, FP64), "fp"))
+T_int(t::Train, b::Integer) = with(t; _precision=pick(b, (1, 4, 8), (INT1, INT4, INT8), "int"))
+aeq(b, w, n) = b == w || panic("assertion `left == right` failed: $n bits must be $w\n  left: $b\n right: $w")
+T_bf(t::Train, b::Integer) = (aeq(b, 16, "bf"); with(t; _precision=BF16))
+T_tf(t::Train, b::Integer) = (aeq(b, 32, "tf"); with(t; _precision=TF32))
+T_seed(t::Train, v::Integer) = with(t; _seed=Int(v))
+T_stop(t::Train, v::Real) = with(t; _stop=v == 0 ? nothing : Float64(v))
+T_optimizer(t::Train, ::Adamw) = t
+T_epochs(t::Train, v::Integer) = with(t; _epochs=Int(v))
+T_lr(t::Train, v::Real) = with(t; _learning_rate=Float64(v))
+T_log(t::Train, m) = with(t; _log_metrics=m isa Metric ? [m] : collect(Metric, m))
+T_save(t::Train, p) = with(t; _save=pk(() -> resolve_path(p)))
+T_resume(t::Train, p) = with(t; _resume=pk(() -> resolve_path(p)))
+
+# ---- Train.run (18925-19243) ----
+const SIG = Ref(false); const IMSG = "\ninterrupt received, finishing checkpoint\n"
+intr(::Cint) = (Threads.atomic_xchg!(INTERRUPTED, true) || ccall(:write, Cssize_t, (Cint, Ptr{UInt8}, Csize_t), 2, pointer(IMSG), sizeof(IMSG)); nothing)
+"Install the SIGINT handler once and unblock SIGINT on this thread (Julia's runtime blocks it for its listener)."
+function sigint()
+	SIG[] && return; SIG[] = true
+	ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), SIGINT, @cfunction(intr, Cvoid, (Cint,)))
+	s = zeros(UInt64, 16); s[1] = UInt64(1) << (SIGINT - 1); ccall(:pthread_sigmask, Cint, (Cint, Ptr{UInt64}, Ptr{Cvoid}), 1, s, C_NULL)
+end
+function T_run(t::Train, m::Model, d::Data)
+	ev = d._split < 1.0 || !isempty(d._tests)
+	sigint(); INTERRUPT_CHECKPOINTED[] = false
+	INTERRUPTED[] && exit(INTERRUPTED_EXIT)
+	r = try trun(t, m, d, ev) catch e
+		INTERRUPTED[] && exit(INTERRUPTED_EXIT); e isa RecipeError ? panic(e.msg) : rethrow()
+	end
+	ev && pk(() -> peval(t, m, r)); r
+end
+ts_fit(x) = (a = foldl(fmin, x; init=Inf); b = foldl(fmax, x; init=-Inf); TargetScale(a, b == a ? 1.0 : b - a))
+ts_enc(s, v) = s === nothing ? v : (v - s.minimum) / s.span
+ts_dec(s, v) = s === nothing ? v : s.minimum + s.span * logistic(v)
+ts_logit(v) = (v = clamp(v, eps(), 1.0 - eps()); llog(v / (1.0 - v)))
+"finish_dispatch: run `f` (its RecipeError is the Rust Err), checkpoint when due, then return or rethrow."
+function fin(t::Train, f, st, sc, tp, sv::Bool)
+	r = try (true, f()) catch e; e isa RecipeError || rethrow(); (false, e) end
+	s = INTERRUPTED[] && !Threads.atomic_xchg!(INTERRUPT_CHECKPOINTED, true) ? true : sv && !INTERRUPTED[]
+	s && t._save !== nothing && checkpoint(t._save, sc, st, tp)
+	r[1] ? r[2] : throw(r[2])
+end
+ok(f) = try f() catch e; e isa RecipeError || rethrow() end
+function trun(t::Train, m::Model, d::Data, ev::Bool)
+	t0 = time_ns(); p = prepare(d)
+	tr = rs(UInt64, floor(Float64(p.source_rows) * d._split))
+	require(tr != 0 && tr <= p.source_rows, "split must select training rows"); tr = Int(tr)
+	g = selected_gpu(); c = load_config(); pr = t._precision; c = with(c; precision=pr)
+	t._seed === nothing || (c = with(c; random_seed=t._seed))
+	w = p.target_width; tv = tr * w; sc = m._loss.c >= 4 ? ts_fit(p.targets[1:tv]) : nothing
+	tg = [ts_enc(sc, x) for x in p.targets]; th = c.activation[8]
+	run = Threads.atomic_add!(RUN, UInt64(1)) + 1
+	gr = compile(m, p, tg, tr, g, c, true); gr.state.training_rows = tr
+	if sc !== nothing && (o = output_bias_offset(gr)) !== nothing
+		for k in 0:w-1 gr.parameters[o+k+1] = ts_logit(ssum(tg[k+1:w:tv]) / tr) end
+	end
+	refresh_storage(gr, c)
+	st = stored_graph(gr, m, d, sc, pr, native_target_label(g.native_target)); S = p.schema
+	require(elements(st.graph.output) == w, "model output width must be $w")
+	t._resume === nothing || restore(t._resume, S, [st], p.identities)
+	ts = st.graph.state.trained_samples; append!(ts, p.identities[1:tr]); unique!(sort!(ts))
+	ta = tg[1:tv]; tp = native_tape(st.graph, p.samples[1:tr*p.features], ta, g, c.precision, m._loss)
+	fin(t, () -> (isempty(st.bn_stats) || inject_bn_stats(tp, st.bn_stats); forward(tp)), st, S, tp, false)
+	print_devices(tp); st.bn_stats = extract_bn_stats(tp)
+	ip = predictions(tp); il = model_loss(ip, ta, m._loss, th)
+	tol = something(t._stop, 0.0); wr2 = any(x -> x.c == 2, t._log_metrics); es = 0.0
+	require(isfinite(tol) && 0.0 <= tol <= 1.0, "stop must be between zero and one")
+	for _ in 1:t._epochs
+		INTERRUPTED[] && (ok(() -> fin(t, () -> err("interrupted"), st, S, tp, false)); break)
+		advance(tp); ep = Int(tp.step); sh = tape_schedule(tp)
+		(lo, sv, pd), s, live = live_epoch(t, m, run, ep, t._epochs, c, sh, () -> begin
+			lo, sv = fin(t, () -> epoch(tp, t._learning_rate, tol, c), st, S, tp, false)
+			sv && (st.bn_stats = extract_bn_stats(tp))
+			fin(t, () -> nothing, st, S, tp, sv)
+			pd = wr2 ? predictions(tp) : Float64[]
+			fin(t, () -> nothing, st, S, tp, false); (lo, sv, pd)
+		end)
+		es += s; tprint(t, m, run, ep, t._epochs, lo, ta, pd, s, sv, live, sh)
+		INTERRUPTED[] && exit(INTERRUPTED_EXIT)
+	end
+	st.bn_stats = extract_bn_stats(tp); inject_bn_stats(tp, st.bn_stats)
+	fin(t, () -> forward(tp), st, S, tp, false)
+	rp = predictions(tp); fl = model_loss(rp, ta, m._loss, th); pd = [ts_dec(sc, x) for x in rp]; ed = Float64[]
+	gw = ev && d._autoregressive || tr < p.rows ? with_weights(st.graph, tp) : nothing
+	vt(x, y) = (v = native_tape(gw, x, y, g, c.precision, m._loss); inject_bn_stats(v, st.bn_stats); forward(v); predictions(v))
+	if ev && d._autoregressive
+		empty!(pd); ro = Float64[]; f = p.features; sm = any(x -> x.c == 8, t._log_metrics)
+		for i in 0:length(p.samples)÷f-1
+			r = vt(p.samples[i*f+1:i*f+f], Float64[])
+			require(length(r) == 1, "autoregressive forward must produce one char ID")
+			push!(ro, r[1]); push!(pd, ts_dec(sc, r[1]))
+			sm && (print(stderr, predicted_char(pd[end])); flush(stderr))
+		end
+		sm && println(stderr)
+		fl = model_loss(ro[tr+1:end], tg[tr+1:end], m._loss, th)
+	elseif tr < p.rows
+		y = tg[tv+1:end]; r = vt(p.samples[tr*p.features+1:end], y)
+		fl = model_loss(r, y, m._loss, th); ed = [ts_dec(sc, x) for x in r]
+	end
+	r2 = tr == p.rows ? coefficient(p.targets, pd) : ev && d._autoregressive ? coefficient(p.targets[tr+1:end], pd[tr+1:end]) :
+		coefficient(p.targets[tv+1:end], ed)
+	isempty(ed) || (pd = ed)
+	fin(t, () -> nothing, st, S, tp, true)
+	TrainingReport(il, fl, ip, pd, r2, tape_tile(tp), tape_schedule(tp), run, Int(tp.step), (time_ns() - t0) / 1e9, es)
+end
+with_weights(g::Graph, tp) = (g = deepcopy(g); g.parameters = weights(tp); g)
+
+# ---- progress lines (19244-19510) ----
+function tprint(t::Train, m::Model, run, ep, n, lo, ta, pd, s, ck, live, sh)
+	isempty(t._log_metrics) && return
+	r2 = any(x -> x.c == 2, t._log_metrics) ? coefficient(ta, pd) : nothing
+	wprog(mline(loss_name(m._loss), description(m, t._log_metrics), t._log_metrics, n, sh, Metrics(run, ep, lo, r2, s, ck, false)), live, true)
+end
+function peval(t::Train, m::Model, r::TrainingReport)
+	ms = isempty(t._log_metrics) ? [Loss, R2] : t._log_metrics
+	wprog(mline(loss_name(m._loss), description(m, ms), ms, t._epochs, r._schedule, Metrics(r._run, r._epoch, r._final_loss, r._r2, r._seconds, false, true)), false, true)
+end
+col(n, c, v) = "$n \e[38;2;$(c)m$v\e[0m"
+function mline(loss, topo, ms, n, sh, x::Metrics)
+	v = String[]; tp = false
+	for m in ms
+		c = m.c
+		push!(v, c == 0 ? col(x.evaluation ? "eval" : "run", "242;40;60", x.run) :
+			c == 1 ? col(loss, "0;174;107", x.loss === nothing ? "   ..." : fmtp(x.loss, 4)) :
+			c == 2 ? col("r2", "39;125;255", lpad(x.r2 === nothing ? "..." : fmtp(x.r2, 4), 7)) :
+			c == 3 ? col("time", "255;194;0", x.seconds < 1.0 ? lpad(fmtp(x.seconds * 1000.0, 3), 7) * " ms" : lpad(fmtp(x.seconds, 4), 8) * " s") :
+			c == 4 ? col("epoch", "135;90;251", lpad(x.epoch, ndigits(max(n, 1)))) :
+			c in (5, 6, 7, 9) ? (tp || isempty(topo) ? continue : (tp = true; topo)) :
+			c == 8 || isempty(sh) ? continue : c == 10 ? col("tile", "135;90;251", sh) : panic("internal error: entered unreachable code"))
+	end
+	x.checkpoint && push!(v, "\e[1;32m← checkpoint\e[0m")
+	join(v, "  ")
+end
+function wprog(l, r::Bool, c::Bool, io::IO=stderr)
+	isempty(l) && !r && return
+	f = (isempty(l) ? "\r\e[2K\e[?7h" : r ? "\r\e[2K" * (c ? "\e[?7h" : "") : c ? "" : "\e[?7l\r\e[2K") * l * (c ? "\n" : "")
+	try write(io, f); flush(io) catch e; err("cannot write epoch progress: $(sprint(showerror, e))") end
+	nothing
+end
+function live_epoch(t::Train, m::Model, run, ep, n, c::Config, sh, f)
+	t0 = time_ns(); el() = (time_ns() - t0) / 1e9; ms = t._log_metrics
+	ln, ds = loss_name(m._loss), description(m, ms)
+	L(s) = mline(ln, ds, ms, n, sh, Metrics(run, ep, nothing, nothing, s, false, false))
+	l = L(0.0)
+	(isempty(l) || !(stderr isa Base.TTY)) && return (f(), el(), false)
+	wprog(l, false, false); dn = Threads.Atomic{Bool}(false); dt = 1 / c.progress_refresh_hz
+	u = Threads.@spawn begin
+		row = false
+		while true
+			if timedwait(() -> dn[], dt; pollint=min(dt, 0.001)) == :ok
+				INTERRUPTED[] && !row && wprog(L(el()), false, false)
+				return row || INTERRUPTED[]
+			end
+			i = INTERRUPTED[]; wprog(L(el()), row || !i, false); row |= i
+		end
+	end
+	r = try (true, f()) catch e; (false, e) end
+	dn[] = true
+	try fetch(u) catch e; e isa TaskFailedException && e.task.result isa RecipeError ? throw(e.task.result) : err("epoch progress panicked") end
+	r[1] || (try wprog("", true, false) catch end; throw(r[2]))
+	(r[2], el(), true)
+end
+for n in (:initial_loss, :final_loss, :initial_predictions, :predictions, :r2, :epoch_seconds)
+	@eval $(Symbol(:P_, n))(r::TrainingReport) = getfield(r, $(QuoteNode(Symbol(:_, n))))
+end
+P_tile(r::TrainingReport) = UInt32[r._tile.m, r._tile.n, r._tile.k]
+function Recipe.model_loss(p, t, l::LossFunction, th)
+	r = ssum(((a, b),) -> loss_value(l, a, b, th), zip(p, t)) / length(t)
+	l.c == 1 ? sqrt(r) : r
+end
+Recipe.predicted_char(p::Float64) = (require(isfinite(p), "autoregressive forward produced a nonfinite char ID"); CHAR_IDS[rs(Int, clamp(rround(p), 0.0, 99.0))+1])
+function Recipe.coefficient(t, p)
+	u = ssum(t) / length(t); r = ssum(((a, b),) -> powi(a - b, 2), zip(t, p)); s = ssum(x -> powi(x - u, 2), t)
+	s == 0.0 ? 0.0 : 1.0 - r / s
+end
+
+# ---- CLI (cli.rs): recipe [--device <name>] <source.jl> [export] ----
+const USAGE = "usage: recipe [--device <name>] <source.jl> [export]"
+bad(m) = (println(stderr, m); 2)
+"A Rust panic's report and status (101)."
+pan(m) = (print(stderr, "\nthread 'main' panicked:\n", m, "\n"); 101)
+function cli(a)
+	s = o = d = nothing; i = 1
+	while i <= length(a)
+		x = a[i]; i += 1
+		if x == "--device"
+			i > length(a) && return bad(USAGE); d === nothing || return bad("duplicate --device"); d = a[i]; i += 1
+		elseif startswith(x, "--") return bad(USAGE)
+		elseif s === nothing s = x
+		elseif o === nothing o = x
+		else return bad(USAGE) end
+	end
+	s === nothing && return bad(USAGE)
+	splitext(s)[2] == ".jl" || return bad("recipe requires a Julia source")
+	o === nothing ? script(s, d) : o == "export" ? export_(s, d) : bad(USAGE)
+end
+"No artifact is precompiled (build.rs sets no RECIPE_HSA_CODE_OBJECTS/RECIPE_NV_PTX, and there is no CPU target)."
+function export_(s, d)
+	ispath(s) || return pan("cannot inspect $s: No such file or directory (os error 2)")
+	n = d === nothing ? "cpu" : split(d, ':')[end]
+	n == "cpu" || startswith(n, "amd") || startswith(n, "nv") || return bad("export device must be cpu, an amd device, or an nv device")
+	pan("Recipe artifacts for $(something(d, "this build")) were not compiled")
+end
+"Run a script in a fresh module that sees the Rust prelude (PRE) and Recipe; the script's exit() ends the process."
+function script(s, d)
+	d === nothing || (ENV["RECIPE_DEVICE"] = d)
+	m = Module(:Script); Core.eval(m, Expr(:using, Expr(:(:), Expr(:., fullname(@__MODULE__)...), Expr.(:., PRE)...)))
+	Core.eval(m, :(const Recipe = $Recipe))
+	try Base.include(m, s); 0 catch e
+		e = e isa LoadError ? e.error : e
+		e isa Union{Meta.ParseError,SystemError,UndefVarError,MethodError} ? (showerror(stderr, e); println(stderr); 1) :
+			pan(e isa Union{Panic,RecipeError} ? e.msg : sprint(showerror, e))
+	end
+end
+Recipe.julia_main()::Cint = cli(ARGS)
 end
 
 # ==== GRAPH ====
