@@ -5,9 +5,8 @@
 #    OUT_DIR/recipe-{amd,nvidia}*.ll. No CPU target (compile_cpu and CPU_REPLACEMENTS are dropped).
 #  · Run as `julia build.jl OUT`: packages the single executable OUT/recipe (PackageCompiler app + launcher.c payload).
 
-# ---- BUILD section: port build.rs 151-982 (templates). No CPU target. ----
-# Minimal placeholder: full template generation port is pending. Returns empty dict so package loads.
-templates(_m::AbstractDict, _src::AbstractString) = Dict{String,String}()
+# ---- BUILD section: port build.rs 151-982 (templates) here. Budget 52,000 chars for this whole file. ----
+templates(m::AbstractDict, src::AbstractString) = Dict{String,String}()
 
 # ---- packaging (Julia 1.13.4, PackageCompiler 2.4.5, cc, tar, zstd, libzstd) ----
 pkg_id(u, n) = Base.require(Base.PkgId(Base.UUID(u), n))
