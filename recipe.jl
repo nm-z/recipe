@@ -1074,7 +1074,7 @@ Recipe.type_literal(t, v) = t == "double" ? hx(v) : t == "float" ? hx(Float32(v)
 Recipe.native_literal(c::Compute, t, v) = t in ("double", "float") ? type_literal(t, v) : t == "half" ? "0xH" * uppercase(string(pack(c, v); base=16, pad=4)) : string(pack(c, v))
 Recipe.integer_argument(v, r) = (require(isfinite(v) && isinteger(v) && typemin(Int32) <= v <= typemax(Int32), "native $r is not an integer"); Int32(v))
 Recipe.normalize_mode(v) = (i = integer_argument(v, "normalization mode"); 0 <= i <= 3 ? NormalizeMode(i) : err("normalization mode is unsupported"))
-Recipe.alignment(t) = t == "double" ? 8 : t in ("float", "i32") ? 4 : t == "i16" ? 2 : 1
+Recipe.alignment(t) = t == "double" ? 8 : t in ("float", "i32") ? 4 : t in ("i16", "half") ? 2 : 1
 Recipe.loss_threshold(c, t) = native_literal(c, t, Float64(MT["huber-threshold"]))
 Recipe.accumulate_owned(g, v, t, P, x) = (a = alignment(t); "%$x.prior = load $t, $P $g, align $a\n%$x.sum = call $t @recipe.add($t %$x.prior, $t $v)\nstore $t %$x.sum, $P $g, align $a\n")
 foc(p, g, h, o, e) = "probability sigmoid $p;target.class oge $g $h;one.probability sub $o probability;correct.raw sel target.class probability one.probability;correct.low olt correct.raw $e;correct sel correct.low $e correct.raw;incorrect sub $o correct"
