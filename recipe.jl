@@ -771,7 +771,7 @@ function Recipe.emit_fixed_primitives(m::NativeModelIr, b::Backend, mx::Bool, rv
 				function bd(o, p)
 					ld(o, p); gl(o, "%$x.incoming.ptr", "%$x.incoming", D, p); print(o, fw.code, rc.code); fa = "%$x.first.adjoint.ptr"
 					print(o, "$fa = getelementptr inbounds $T, $P $SA, i32 $p\n")
-					if n.second >= 0
+					if n.second != -2
 						sa = "%$x.second.adjoint.ptr"
 						print(o, accumulate_owned(fa, rc.first_adjoint, T, P, "$x.first.owned"), "$sa = getelementptr inbounds $T, $P $SEA, i32 $p\n", accumulate_owned(sa, rc.second_adjoint, T, P, "$x.second.owned"))
 					else
@@ -1074,7 +1074,7 @@ Recipe.type_literal(t, v) = t == "double" ? hx(v) : t == "float" ? hx(Float32(v)
 Recipe.native_literal(c::Compute, t, v) = t in ("double", "float") ? type_literal(t, v) : t == "half" ? "0xH" * uppercase(string(pack(c, v); base=16, pad=4)) : string(pack(c, v))
 Recipe.integer_argument(v, r) = (require(isfinite(v) && isinteger(v) && typemin(Int32) <= v <= typemax(Int32), "native $r is not an integer"); Int32(v))
 Recipe.normalize_mode(v) = (i = integer_argument(v, "normalization mode"); 0 <= i <= 3 ? NormalizeMode(i) : err("normalization mode is unsupported"))
-Recipe.alignment(t) = t == "double" ? 8 : t in ("float", "i32") ? 4 : t == "i16" ? 2 : 1
+Recipe.alignment(t) = t == "double" ? 8 : t in ("float", "i32") ? 4 : t in ("i16", "half") ? 2 : 1
 Recipe.loss_threshold(c, t) = native_literal(c, t, Float64(MT["huber-threshold"]))
 Recipe.accumulate_owned(g, v, t, P, x) = (a = alignment(t); "%$x.prior = load $t, $P $g, align $a\n%$x.sum = call $t @recipe.add($t %$x.prior, $t $v)\nstore $t %$x.sum, $P $g, align $a\n")
 foc(p, g, h, o, e) = "probability sigmoid $p;target.class oge $g $h;one.probability sub $o probability;correct.raw sel target.class probability one.probability;correct.low olt correct.raw $e;correct sel correct.low $e correct.raw;incorrect sub $o correct"
@@ -1103,11 +1103,11 @@ function Recipe.emit_pointers(m::NativeModelIr, b, i, p::NodePlan, r::Bool, io::
 	x, n, L = "n$i", p.node, m.layout
 	g(a, o, s) = (print(io, ptr_gep(b, a, o, "$x.$s")); "%$x.$s")
 	s = n.source >= 0 ? g("values", L.values[n.source+1], "source") : "%samples"
-	d = n.second >= 0 ? g("values", L.values[n.second+1], "second") : s
+	d = n.second >= 0 ? g("values", L.values[n.second+1], "second") : n.second == -1 ? "%samples" : s
 	g("values", p.value, "value"); g("contexts", p.context, "context"); r && g("adjoints", p.adjoint, "delta")
 	g("weights", checked_mul(n.offset, bytes(m.precision.model), "native parameter offset"), "weights")
 	a = r && n.source >= 0 ? g("adjoints", L.adjoints[n.source+1], "source.adjoint") : "%input_adjoint"
-	ModelPointers(s, d, "%$x.value", "%$x.context", "%$x.delta", "%$x.weights", a, r && n.second >= 0 ? g("adjoints", L.adjoints[n.second+1], "second.adjoint") : a)
+	ModelPointers(s, d, "%$x.value", "%$x.context", "%$x.delta", "%$x.weights", a, r && n.second >= 0 ? g("adjoints", L.adjoints[n.second+1], "second.adjoint") : r && n.second == -1 ? "%input_adjoint" : a)
 end
 "Stored weight → (spec, quantization)."
 qf(s) = (p = spec(s.format); p === nothing && err("native quantized format $(Int(s.format.code)) is unavailable"); (p, Recipe.QUANT.quant(p.codec)))
